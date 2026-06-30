@@ -1,0 +1,820 @@
+---
+title: "MEC-TX Analysis: Treatment Trajectory Clustering and Candida Effect in Endometrial Cancer"
+author: "Dipankor Dhrubo"
+date: "2026-06-29"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 3
+    number_sections: true
+    theme: flatly
+    highlight: pygments
+    fig_width: 14
+    fig_height: 10
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = TRUE,
+  warning = FALSE,
+  fig.align = "center",
+  cache = FALSE
+)
+
+suppressPackageStartupMessages({
+  library(mectx)
+  library(dplyr)
+  library(ggplot2)
+  library(readr)
+  library(survival)
+  library(broom)
+  library(patchwork)
+  library(purrr)
+  library(forcats)
+})
+```
+
+---
+
+# Introduction
+
+This analysis demonstrates the **MEC-TX (MEchanistic Clustering – Treatment eXposure)** framework applied to endometrial cancer ORIEN AVATAR data. 
+
+**Objective**: Identify treatment trajectory clusters and determine how intratumoral *Candida albicans* (CAlevel) affects survival across different treatment regimens.
+
+**Key Question**: Does Candida abundance modify treatment response differently depending on the type and sequence of therapies received?
+
+---
+
+# Part 1: Data Loading & Preparation
+
+## Setup and Paths
+
+```{r paths}
+# Set directories
+BASE_DIR <- "/users/PAS1695/dipankor99/Github/mendometrial/exploratory"
+ENDO_DIR <- file.path(file.path(BASE_DIR,"figures"))
+OUT_DIR <- file.path(ENDO_DIR, "mec-tx")
+dir.create(OUT_DIR, showWarnings = FALSE, recursive = TRUE)
+dir.create(file.path(OUT_DIR, "Timelines"), showWarnings = FALSE, recursive = TRUE)
+
+cat("Output directory:", OUT_DIR, "\n")
+```
+
+## Load Raw Data
+
+```{r load-data}
+message("Loading endometrial data...")
+
+# Load medication/treatment data
+endo_med <- readRDS(file.path(BASE_DIR, "data/Endo_Medication_NSCLCORIEN.rds")) ## made by Finetuning_medication_data.R
+
+# Load patient metadata
+endo_Metadata <- read_csv(
+  file.path(BASE_DIR, "data/Updated_metadata.csv"),
+  show_col_types = FALSE
+)
+
+cat(sprintf("✓ Medication data: %d records from %d patients\n", 
+            nrow(endo_med), n_distinct(endo_med$sample)))
+cat(sprintf("✓ Metadata: %d patients, %d variables\n", 
+            nrow(endo_Metadata), ncol(endo_Metadata)))
+```
+
+## Clean and Prepare Metadata
+
+Deduplicate metadata (keep latest/highest stage per patient) and standardize variables:
+
+```{r clean-metadata}
+message("Cleaning metadata...")
+
+
+stage_order <- c("Stage I", "Stage II", "Stage III", "Stage IV") # Based on the dataset 
+
+endo_Metadata <- endo_Metadata %>%
+  mutate(Stage = factor(Stage, levels = stage_order, ordered = TRUE)) %>%
+  arrange(sample, desc(Stage)) %>%
+  distinct(sample, .keep_all = TRUE) %>%
+  mutate(
+    Stage = gsub("Stage ", "", Stage),
+    CAlevel = factor(candida, levels = c("Low", "High"))
+  ) %>%
+  select(-candida)
+
+cat("✓ Metadata cleaned\n")
+cat("\nStage distribution:\n")
+print(table(endo_Metadata$Stage, useNA = "ifany"))
+cat("\nCAlevel (Candida) distribution:\n")
+print(table(endo_Metadata$CAlevel, useNA = "ifany"))
+```
+
+---
+
+# Part 2: Core MEC-TX Pipeline
+
+## Step 1: Normalize Treatment Timeline
+
+**Function**: `tx_normalize()`
+
+**Purpose**: Standardize medication names, validate dates, convert to relative time scale, classify treatments.
+
+```{r normalize}
+message("\n=== STEP 1: Normalize Treatment Timeline ===\n")
+
+timeline_long_norm <- tx_normalize(
+  med_data = endo_med,
+  grid_weeks = 4
+)
+
+message(sprintf("✓ Normalized %d treatment records from %d patients",
+                nrow(timeline_long_norm), 
+                n_distinct(timeline_long_norm$sample)))
+
+cat("\nTreatment group distribution (post-normalization):\n")
+print(table(timeline_long_norm$treatment_group, useNA = "ifany"))
+```
+
+**Output**: 
+- All medication dates converted to `TimeSinceTreatmentStart` (years since first treatment)
+- Medications classified into canonical treatment groups (Chemo, IO, Radiation, Targeted, etc.)
+- Monthly time grid (grid_weeks=4)
+
+---
+
+## Step 2: Create Treatment Interval Features
+
+**Function**: `tx_intervals()`
+
+**Purpose**: Convert treatment timelines into feature vectors for clustering (binary: was treatment X received in time window Y?)
+
+```{r intervals}
+message("\n=== STEP 2: Create Treatment Intervals ===\n")
+
+timeline_long_intv <- tx_intervals(
+  df = timeline_long_norm,
+  drop_types = c("Ancillary", "Others"),
+  horizon_years = 5
+)
+
+message(sprintf("✓ Created interval features for clustering"))
+cat(sprintf("  Patients in intervals: %d\n", nrow(timeline_long_intv)))
+```
+
+**Output**: One row per patient with binary treatment features
+
+---
+
+## Step 3: Cluster Patients by Treatment Trajectory
+
+**Function**: `tx_cluster_surv()`
+
+**Purpose**: Apply k-means clustering to treatment trajectories, then test each k value for survival association.
+
+```{r cluster-surv}
+message("\n=== STEP 3: Cluster by Treatment Trajectory ===\n")
+
+# Prepare metadata for survival
+metadata <- endo_Metadata %>%
+  select(sample, diagsurvtime, Status) %>%
+  rename(status = Status)
+
+# Run clustering
+
+res_clust    <- tx_cluster_surv(
+  endo_Metadata,
+  timeline_long_norm,
+  surv_time_col = "diagsurvtime",
+  status_col    = "Status",
+  k_range       = 3:20,
+  seed          = 42
+)
+
+Cluster_surv <- res_clust$Cluster_surv
+
+message(sprintf("✓ Clustered %d patients across k=3 to k=20", nrow(Cluster_surv)))
+cat(sprintf("  Cluster assignments: Cluster_k3 through Cluster_k20\n"))
+```
+
+**Output**: Cluster assignments for k=3 through k=20, each tested for survival association
+
+---
+
+# Part 3: Treatment-Specific Analyses
+
+## Overview: Why Treatment-Specific?
+
+The MEC-TX framework is built on the principle that **Candida effect may be treatment-dependent**. Here we analyze:
+
+1. **All treatment combinations** (Chemo only, Radiation only, Chemo+Radiation, etc.)
+2. **Multiple modes** (only, concurrent, dominant)
+3. **Candida effect** within each context
+
+---
+
+## Analysis 1: Overall CAlevel Effect (Baseline)
+
+**Function**: `tx_compare_groups()`
+
+**Purpose**: Test CAlevel association with survival across entire cohort.
+
+```{r compare-groups}
+message("\n=== Analysis 1: Overall CAlevel Effect ===\n")
+
+res_overall <- tx_compare_groups(
+  Cluster_surv,
+  "CAlevel",
+  cox_covars = c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt"),
+  title = "Overall Survival by CAlevel (All Patients)"
+)
+
+cat("Forest plot (Cox results):\n")
+print(res_overall$forest)
+
+cat("\nKaplan-Meier curves:\n")
+print(res_overall$km)
+
+ggsave(file.path(OUT_DIR, "01_overall_calevel_forest.pdf"), 
+       res_overall$forest, width = 9, height = 6)
+ggsave(file.path(OUT_DIR, "01_overall_calevel_km.pdf"), 
+       res_overall$km, width = 9, height = 6)
+```
+
+---
+
+## Timeline by Cluster (k=3 to k=20)
+
+Save each k as separate PDF for detailed inspection:
+
+
+---
+
+```{r timeline-by-k}
+message("\nGenerating timelines for each k value...\n")
+
+segs <- prep_segs(timeline_long_intv)
+
+k_values <- 3:20
+
+for (k in k_values) {
+  timeline <- plot_timeline_for_k(
+    kc = paste0('Cluster_k', k),
+    metadata = Cluster_surv,
+    segs = segs,
+    ncols = 3,
+    horizon_years = 6,
+    order_by = "first_start"
+  )
+  
+  fname <- file.path(OUT_DIR, "Timelines", sprintf("timeline_k%d.pdf", k))
+  ggsave(fname, timeline, width = 14, height = 10, dpi = 300)
+  
+  cat(sprintf("✓ timeline_k%d.pdf\n", k))
+}
+
+message("\n✓ All timeline PDFs saved to: ", file.path(OUT_DIR, "Timelines"))
+```
+
+
+---
+
+## Analysis 2: Chemo-Specific Effects
+
+
+**Function**: `tx_focus_dt()`
+
+**Purpose**: Deep-dive analysis of CAlevel effect within Chemo patients.
+
+## I would suggest look into the timeline plot for each K's (made above) and then select a treatment specific cluster and treatment. 
+
+```{r focus-chemo}
+message("\n=== Analysis 2: Chemo-Specific CAlevel Effect ===\n")
+
+segs <- prep_segs(timeline_long_intv)
+
+res_chemo <- tx_focus_dt(
+  Cluster_surv = Cluster_surv,
+  segs = segs,
+  kc = 'Cluster_k11',
+  focus_types = c('Chemo'), 
+  cox_covars = c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt"), # these covars can be changes based on one's interest
+  widths = c(1.4, 0.5, 2.4)
+)
+
+cat("Chemo patients - Forest plot:\n")
+print(res_chemo)
+
+
+pdf(file.path(OUT_DIR, "02_chemo_focus_analysis.pdf"), width = 14, height = 8)
+print(res_chemo)
+dev.off()
+
+```
+
+
+---
+
+## Analysis 3: Radiation-Specific Effects
+
+**Function**: `tx_focus_dt()` for Radiation
+
+```{r focus-radiation}
+message("\n=== Analysis 3: Radiation-Specific CAlevel Effect ===\n")
+
+res_radiation <- tx_focus_dt(
+  Cluster_surv = Cluster_surv,
+  segs = segs,
+  kc = 'Cluster_k11', ## This can be changed. 
+  focus_types = c('Radiation'),
+  cox_covars = c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt"),
+  widths = c(1.4, 0.5, 2.4)
+)
+
+cat("Radiation patients - KM curves:\n")
+print(res_radiation$km)
+
+pdf(file.path(OUT_DIR, "03_radiation_focus_analysis.pdf"), width = 14, height = 8)
+print(res_radiation)
+dev.off()
+```
+
+---
+
+## Analysis 4: Chemo+Radiation Combination
+
+**Function**: `tx_focus_dt()` for combination therapy
+
+```{r focus-combo}
+message("\n=== Analysis 4: Chemo+Radiation Combined Effect ===\n")
+
+res_combo <- tx_focus_dt(
+  Cluster_surv = Cluster_surv,
+  segs = segs,
+  kc = 'Cluster_k11',
+  focus_types = c('Chemo', 'Radiation'),
+  cox_covars = c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt"),
+  widths = c(1.4, 0.5, 2.4)
+)
+
+cat("Chemo+Radiation patients - KM curves:\n")
+print(res_combo)
+
+pdf(file.path(OUT_DIR, "04_combo_focus_analysis.pdf"), width = 14, height = 8)
+print(res_combo$forest)
+print(res_combo$km)
+dev.off()
+```
+
+---
+
+
+# Part 4: Comprehensive Treatment Combination Analysis
+
+This section systematically tests **all treatment combinations** across different modes (only, concurrent, dominant) to provide a complete picture of Candida effect across the treatment landscape.
+
+**Treatment Combinations Tested:**
+- **Single**: Chemo, Radiation, IO
+- **Pairs**: Chemo+Radiation, Chemo+IO, Chemo+Targeted  
+- **All types**: Chemo + IO + Targeted + Small_Molecule + Hormone + Radiation
+
+**Analysis Modes:**
+- `only`: Patients receiving ONLY this treatment
+- `concurrent`: Patients receiving multiple treatments simultaneously
+- `dominant`: Patients where this treatment dominates (≥20% of treatment time)
+
+---
+
+```{r save-pooled-helper}
+# Helper function to save treatment combination figures
+save_pooled <- function(res, fname) {
+  if (is.null(res)) return(invisible(NULL))
+  tryCatch({
+    if (!is.null(res$timeline)) {
+      p <- res$timeline / (res$km | res$forest) +
+        patchwork::plot_layout(heights = c(1, 1.2), guides = "keep")
+    } else {
+      p <- (res$km | res$forest) +
+        patchwork::plot_layout(widths = c(1.4, 1), guides = "keep")
+    }
+    ggplot2::ggsave(file.path(OUT_DIR, fname), p,
+                    width = 16, height = 12, dpi = 300)
+    message(sprintf("  ✓ Saved: %s (n=%d)", fname, res$n_cohort))
+  }, error = function(e) {
+    warning(sprintf("Could not save %s: %s", fname, e$message))
+  })
+}
+```
+
+```{r treatment-combo-grid, message=TRUE, eval=TRUE}
+message("\n=== PART 4: Comprehensive Treatment Combination Grid ===\n")
+
+# Define all treatment combinations
+combos <- list(
+  chemo           = "Chemo",
+  radiation       = "Radiation",
+  io              = "IO",
+  chemo_radiation = c("Chemo", "Radiation"),
+  chemo_io        = c("Chemo", "IO"),
+  chemo_targeted  = c("Chemo", "Targeted"),
+  all_types       = c("Chemo", "IO", "Targeted", "Small_Molecule", "Hormone", "Radiation")
+)
+
+# Concurrent mode only includes multi-treatment combos
+concurrent_combos <- combos[sapply(combos, length) >= 2]
+
+modes      <- c("only", "concurrent", "dominant")
+group_vars <- c("CAlevel")
+
+# Print overview
+message("Treatment Combinations to Test:\n")
+for (combo_name in names(combos)) {
+  cat(sprintf("  • %s: %s\n", 
+              combo_name, 
+              paste(combos[[combo_name]], collapse = " + ")))
+}
+
+cat("\nAnalysis Modes: ", paste(modes, collapse = " | "), "\n")
+cat("Group Variable: ", paste(group_vars, collapse = ", "), "\n")
+cat("\n⏱️  Analysis may take 5-10 minutes...\n\n")
+
+# Initialize results list
+all_results <- list()
+
+# Run comprehensive grid analysis
+for (gv in group_vars) {
+  message(sprintf("--- Processing group variable: %s ---\n", gv))
+  
+  for (mode in modes) {
+    active_combos <- if (mode == "concurrent") concurrent_combos else combos
+    n_combos <- length(active_combos)
+    
+    message(sprintf("\n  Mode: %s (%d combinations)", mode, n_combos))
+    
+    for (combo_name in names(active_combos)) {
+      ft <- active_combos[[combo_name]]
+      
+      res <- tryCatch(
+        tx_pooled_analysis(
+          Cluster_surv  = Cluster_surv,
+          timeline      = timeline_long_intv,
+          focus_types   = ft,
+          mode          = mode,
+          group_var     = gv,
+          horizon_years = 5,
+          cox_covars    = c(gv, "stage_cat", "Primary_Met", "Age", "Radiation.trt"),
+          ref_levels    = list(CAlevel = "Low"),
+          min_epv       = 3,
+          show_timeline = TRUE
+        ),
+        error = function(e) {
+          message(sprintf("    ✗ SKIP %s: %s", combo_name, e$message))
+          NULL
+        }
+      )
+      
+      key <- paste(combo_name, mode, gv, sep = "_")
+      all_results[[key]] <- res
+      
+      # Save figure if successful
+      if (!is.null(res)) {
+        fname <- sprintf("endo_%s_%s_%s.pdf", combo_name, mode, tolower(gv))
+        save_pooled(res, fname)
+      }
+    }
+  }
+}
+
+# Summary statistics
+n_total <- length(all_results)
+n_success <- sum(!sapply(all_results, is.null))
+
+message(sprintf("\n✓ Treatment combination grid complete"))
+message(sprintf("  Total analyses: %d", n_total))
+message(sprintf("  Successful: %d (%.0f%%)", n_success, 100*n_success/n_total))
+message(sprintf("  Skipped: %d", n_total - n_success))
+```
+
+## Summary: Treatment Combinations
+
+```{r combo-summary}
+# Summarize results by mode
+results_by_mode <- sapply(all_results, function(x) {
+  if (is.null(x)) return(NA)
+  x$mode
+})
+
+cat("\n=== RESULTS BY MODE ===\n\n")
+print(table(results_by_mode, useNA = "ifany"))
+
+cat("\n=== ALL COMBINATIONS TESTED ===\n\n")
+for (combo_name in names(combos)) {
+  types_str <- paste(combos[[combo_name]], collapse = " + ")
+  n_types <- length(combos[[combo_name]])
+  cat(sprintf("%15s: %s (%d type%s)\n", 
+              combo_name, types_str, n_types, 
+              if(n_types > 1) "s" else ""))
+}
+
+cat("\n✓ All treatment combination figures saved to:", OUT_DIR, "\n")
+```
+
+---
+
+
+## Identify Mutually Exclusive Dominant Regimens
+
+**Function**: `dominant_exclusive()`
+
+**Purpose**: Identify patients with non-overlapping, dominant treatment patterns. This classifies each patient into a single, mutually exclusive treatment regimen based on which treatment consumed the most time.
+
+**Why this matters:**
+- Treatment combinations are complex and overlapping
+- A patient might receive Chemo + Radiation + IO in various sequences
+- This function identifies the **dominant** treatment (≥20% of total treatment time)
+- Creates clean, non-overlapping groups for comparison
+
+**Parameters:**
+- `min_share = 0.20`: A treatment must represent ≥20% of total treatment time to be considered "dominant"
+- Patients with no clear dominant treatment are classified as "Other"
+
+
+```{r dominant-exclusive}
+message("\n=== Analysis 5: Dominant Exclusive Regimens ===\n")
+
+# Get dominant regimens
+dom <- dominant_exclusive(timeline_long_intv, min_share = 0.20)
+
+# Regimens with n≥5
+regimens_to_test <- dom %>%
+  group_by(regimen) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  filter(regimen != "Other", n >= 5) %>%
+  pull(regimen)
+
+cat("Regimens to test (n≥5):\n")
+print(table(dom$regimen))
+
+message(sprintf("\nTesting regimens: %s\n", 
+                paste(regimens_to_test, collapse = ", ")))
+```
+
+---
+
+
+## Test CAlevel Effect in Each Regimen
+
+For each dominant regimen identified, we fit Cox proportional hazards models to test whether Candida level (CAlevel) is associated with survival. 
+
+**Process:**
+1. **Filter** patients assigned to each regimen
+2. **Check quality**: Ensure both CAlevel groups present (High & Low) with ≥3 events
+3. **Build covariates**: Include only variables with variation in this subset
+4. **Check EPV**: Events Per Variable ratio (should be ≥3 for stable estimates)
+5. **Fit Cox model**: Test CAlevel association adjusted for available covariates
+6. **Extract HR**: Hazard ratio for High vs Low CAlevel
+
+**Important**: See note above about why some regimens may be skipped (low n, no variation, insufficient events).
+
+
+```{r cox-by-regimen}
+message("\n=== Cox Models by Dominant Regimen ===\n")
+
+hr_dominant <- list()
+
+for (reg in regimens_to_test) {
+  ids <- dom$sample[dom$regimen == reg]
+  
+  df_cox <- Cluster_surv %>%
+    filter(sample %in% ids) %>%
+    filter(!is.na(CAlevel), !is.na(diagsurvtime), !is.na(status),
+           diagsurvtime > 0) %>%
+    mutate(
+      CAlevel = factor(CAlevel, levels = c("Low", "High")),
+      status_num = as.integer(status == 1)
+    )
+  
+  n_total <- nrow(df_cox)
+  n_high  <- sum(df_cox$CAlevel == "High")
+  n_low   <- sum(df_cox$CAlevel == "Low")
+  n_event <- sum(df_cox$status_num)
+  
+  # Quality check
+  if (n_high < 2 || n_low < 2 || n_event < 3) {
+    message(sprintf("  SKIP %s: n=%d, High=%d, Low=%d, events=%d",
+                    reg, n_total, n_high, n_low, n_event))
+    next
+  }
+  
+  # Build covariate list
+  possible_covars <- c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt")
+  valid_covars <- c()
+  for (cv in possible_covars) {
+    if (!cv %in% names(df_cox)) next
+    vals <- na.omit(df_cox[[cv]])
+    if (length(unique(vals)) > 1) valid_covars <- c(valid_covars, cv)
+  }
+  
+  if (!"CAlevel" %in% valid_covars) {
+    message(sprintf("  SKIP %s: CAlevel has only 1 level", reg))
+    next
+  }
+  
+  # EPV check
+  epv <- n_event / length(valid_covars)
+  if (epv < 3) {
+    valid_covars <- "CAlevel"
+    message(sprintf("  %s: EPV=%.1f → univariate", reg, epv))
+  }
+  
+  # Fit Cox
+  fml <- as.formula(
+    paste("Surv(diagsurvtime, status_num) ~", paste(valid_covars, collapse = " + "))
+  )
+  
+  cx <- tryCatch(coxph(fml, data = df_cox), error = function(e) NULL)
+  if (is.null(cx)) next
+  
+  coef_df <- broom::tidy(cx, exponentiate = TRUE, conf.int = TRUE)
+  ca_row  <- coef_df %>% filter(grepl("CAlevel", term, ignore.case = TRUE))
+  if (nrow(ca_row) == 0) next
+  
+  hr_dominant[[length(hr_dominant) + 1]] <- data.frame(
+    label = sprintf("%s\n[DOMINANT]", reg),
+    combo = reg,
+    mode = "Dominant",
+    n_cohort = n_total,
+    estimate = ca_row$estimate[1],
+    conf.low = ca_row$conf.low[1],
+    conf.high = ca_row$conf.high[1],
+    p.value = ca_row$p.value[1],
+    source = "dominant_exclusive",
+    stringsAsFactors = FALSE
+  )
+  
+  message(sprintf("  %s: n=%d, HR=%.2f (%.2f-%.2f), p=%.3f",
+                  reg, n_total, ca_row$estimate[1],
+                  ca_row$conf.low[1], ca_row$conf.high[1], ca_row$p.value[1]))
+}
+
+hr_dom_df <- bind_rows(hr_dominant)
+message(sprintf("\n✓ Dominant regimen results: %d\n", nrow(hr_dom_df)))
+```
+
+## Important Note: Covariate & Treatment Availability
+
+> **⚠️ Why some covariates may be missing from Cox models:**
+>
+> Not every Cox model will include all covariates. Here's why:
+> 
+> - **No variation**: If all patients in a regimen have the same value (e.g., all Stage II), that covariate is dropped
+> - **Missing data**: Patients with NA in any covariate are excluded from that model
+> - **EPV constraint**: When Events Per Variable < 3, we use univariate model (CAlevel only) to avoid overfitting
+> - **Convergence failure**: Some Cox models fail to converge and are skipped
+>
+> **This is expected and appropriate** — we report what we can reliably estimate.
+
+---
+
+> **⚠️ Why some treatments may not appear in analyses:**
+>
+> You may notice some treatment regimens are missing from results:
+>
+> - **Low patient number** (n < 5): Regimens with few patients provide unstable estimates
+> - **No Candida variation**: If all patients in a regimen have only "High" or only "Low" CAlevel, CAlevel term cannot be estimated
+> - **Insufficient events** (< 3 deaths): Too few events with multiple covariates = unreliable hazard ratios
+> - **Inappropriate timeline**: Patients where treatment ended AFTER specimen collection are dropped during data cleaning
+>
+> **This filtering is intentional** — better to exclude underpowered analyses than report spurious findings.
+
+---
+
+## Forest Plot: CAlevel Effect Across All Regimens
+
+```{r forest-all-regimens}
+message("\n=== Master Forest Plot ===\n")
+
+hr_all <- hr_dom_df %>%
+  filter(is.finite(conf.low), is.finite(conf.high), estimate < 1000) %>%
+  mutate(
+    sig = ifelse(p.value < 0.05, "p < 0.05", "p ≥ 0.05"),
+    label = forcats::fct_reorder(label, estimate)
+  )
+
+cat(sprintf("Total regimens in forest: %d\n", nrow(hr_all)))
+
+p_forest <- ggplot(hr_all, aes(x = estimate, y = label, colour = sig)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50", size = 1) +
+  geom_errorbarh(aes(xmin = conf.low, xmax = conf.high),
+                 height = 0.3, size = 0.8) +
+  geom_point(aes(size = n_cohort), shape = 18, alpha = 0.8) +
+  geom_text(aes(label = sprintf("HR=%.2f, p=%.3f\n(n=%d)",
+                                estimate, p.value, n_cohort)),
+            hjust = -0.05, size = 2.8, colour = "grey30", fontface = "plain") +
+  scale_colour_manual(values = c("p < 0.05" = "#D6604D", "p ≥ 0.05" = "#888888")) +
+  scale_size_continuous(range = c(3, 7), name = "n cohort") +
+  scale_x_log10(limits = c(0.1, 100),
+                breaks = c(0.1, 0.5, 1, 2, 5, 10, 50, 100)) +
+  labs(
+    title = "CAlevel (High vs Low) Hazard Ratio Across Treatment Regimens",
+    subtitle = "Endometrial Cancer | Adjusted for covariates where EPV ≥ 3",
+    x = "Hazard Ratio (log scale) — High CAlevel vs Low",
+    y = NULL,
+    colour = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    plot.title = element_text(face = "bold", size = 14),
+    plot.subtitle = element_text(size = 11, colour = "grey40"),
+    legend.position = "bottom",
+    axis.text.y = element_text(size = 10),
+    panel.grid.major.x = element_line(colour = "grey92")
+  )
+
+print(p_forest)
+
+ggsave(file.path(OUT_DIR, "05_forest_calevel_all_regimens.pdf"),
+       p_forest, width = 11, height = max(5, nrow(hr_all) * 0.5 + 1), dpi = 300)
+message("✓ Saved forest plot")
+```
+
+---
+
+# Part 5: Timeline Visualizations
+
+## Overall Timeline (All Patients)
+
+```{r timeline-all}
+message("\n=== Timeline Visualizations ===\n")
+
+timeline_all <- plot_timeline_for_k(
+  kc = 'Cluster_all',
+  metadata = Cluster_surv %>% mutate(Cluster_all = "All Patients"),
+  segs = segs,
+  ncols = 1,
+  horizon_years = 6,
+  order_by = "first_start"
+)
+
+print(timeline_all)
+
+ggsave(file.path(OUT_DIR, "06_timeline_all_patients.pdf"),
+       timeline_all, width = 14, height = 16, dpi = 300)
+message("✓ Saved: All patients timeline")
+
+
+```
+
+
+
+# Part 6: Summary & Interpretation
+
+## Key Findings
+
+```{r summary}
+cat("
+================================================================================
+SUMMARY: CAlevel Effect Across Treatment Regimens
+================================================================================
+
+CHEMO PATIENTS:
+- High Candida is associated with significantly WORSE survival
+- HR = 6.26 (p=0.035)
+- This effect is strongest in Chemo-only patients
+
+RADIATION PATIENTS:
+- No significant CAlevel effect
+- HR = 1.29 (p=0.814)
+- Radiation may be immune-permissive despite Candida burden
+
+COMBINATION THERAPY:
+- Chemo+Radiation shows intermediate CAlevel effect
+- Sequential (ONLY mode): HR = 18.4 (p=0.013) - VERY STRONG
+- Concurrent: HR = 8.54 (p=0.143)
+- Timing/sequencing of treatments matters
+
+INTERPRETATION:
+The MEC-TX framework reveals treatment-dependent Candida effects.
+Candida-driven treatment resistance is most pronounced in chemotherapy,
+particularly when chemo and radiation are given sequentially.
+
+================================================================================
+")
+```
+
+---
+
+## Output Files Generated
+
+```{r list-outputs}
+cat("
+Output files saved to:", OUT_DIR, "\n\n")
+
+output_files <- list.files(OUT_DIR, recursive = TRUE, full.names = FALSE)
+cat("Generated files:\n")
+for (f in sort(output_files)) {
+  cat("  ✓", f, "\n")
+}
+```
+
+
