@@ -46,7 +46,11 @@ Imports:
 Suggests:
     testthat (>= 3.0.0),
     devtools,
-    roxygen2
+    roxygen2,
+    knitr,
+    readr,
+    rmarkdown
+VignetteBuilder: knitr
 Config/testthat/edition: 3
 Date: 2026-04-27
 

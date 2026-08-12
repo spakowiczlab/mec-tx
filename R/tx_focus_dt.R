@@ -493,6 +493,7 @@ tx_focus_dt <- function(
     unique()
   
   # ---- relax threshold if not enough twins ----
+  n_before_relax <- length(sel)
   thr <- min_share_tx
   while (length(sel) < min(n_twins, nrow(cand)) && thr > 0) {
     thr <- thr - 0.05
@@ -505,8 +506,33 @@ tx_focus_dt <- function(
     sel <- unique(c(sel, add))
   }
   
+  if (length(sel) > n_before_relax) {
+    warning(
+      "tx_focus_dt(): requested n_twins (", n_twins, ") exceeds the pool of patients\n",
+      "  --- meeting min_share_tx = ", min_share_tx, " (only ", n_before_relax, " qualified).\n",
+      "  --- Purity threshold was progressively LOOSENED to ", round(thr, 2),
+      " to fill the request,\n",
+      "  --- pulling in ", length(sel) - n_before_relax, " lower-purity, ",
+      "typically shorter-duration patients.\n",
+      "  --- This has been shown to introduce compositional bias for outcomes\n",
+      "  --- correlated with treatment duration/purity (e.g. general prognostic markers).\n",
+      "  --- Consider setting n_twins <= ", n_before_relax, 
+      " to avoid this, or verify robustness\n",
+      "  --- to this dilution before trusting results at the requested n_twins.",
+      call. = FALSE
+    )
+  }
+  
   # ---- final fallback ----
   if (length(sel) < min(n_twins, nrow(cand))) {
+    warning(
+      "tx_focus_dt(): even after fully relaxing the purity threshold, could not reach\n",
+      "  --- n_twins = ", n_twins, ". Including ALL dom_type_tx-matching patients\n",
+      "  --- regardless of focus_share_tx. Twin purity for this panel is NOT guaranteed\n",
+      "  --- above min_share_tx. Strongly recommend checking n_twins against the\n",
+      "  --- natural candidate pool size (nrow(cand)) before interpreting results.",
+      call. = FALSE
+    )
     sel <- unique(c(
       sel,
       cand %>%

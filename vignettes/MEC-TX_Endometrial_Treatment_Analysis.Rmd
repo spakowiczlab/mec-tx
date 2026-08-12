@@ -2,16 +2,11 @@
 title: "MEC-TX Analysis: Treatment Trajectory Clustering and Candida Effect in Endometrial Cancer"
 author: "Dipankor Dhrubo"
 date: "2026-06-29"
-output:
-  html_document:
-    toc: true
-    toc_float: true
-    toc_depth: 3
-    number_sections: true
-    theme: flatly
-    highlight: pygments
-    fig_width: 14
-    fig_height: 10
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{MEC-TX Analysis: Treatment Trajectory Clustering and Candida Effect in Endometrial Cancer}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
 ---
 
 ```{r setup, include=FALSE}
