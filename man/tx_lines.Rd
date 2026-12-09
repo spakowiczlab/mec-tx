@@ -19,141 +19,181 @@ tx_lines(
   exclude_types = NULL,
   specimen_age_col = "Age.At.Specimen.Collection",
   specimen_buffer = 0.25,
-  filter_timeline = TRUE
+  filter_timeline = TRUE,
+  line_rule = c("hierarchy", "gap"),
+  follow_label = TRUE,
+  label_over_adjuvant = TRUE,
+  fallback = c("class", "none"),
+  other_blocks = TRUE,
+  max_gap = Inf,
+  match_tolerance = 4/52,
+  ann_change_col = "ChangeOfTreatment",
+  ann_surgery_col = "SystemicSurgerySequence",
+  ann_stop_col = "AgeAtMedStop",
+  time_zero = NULL
 )
 }
 \arguments{
-\item{timeline}{A data frame --- the direct output of
-\code{\link{tx_intervals}}. Must contain columns \code{sample},
-\code{start_year}, \code{end_year}, and \code{type}.}
+\item{timeline}{A data frame, the direct output of \code{\link{tx_intervals}}.
+Must contain \code{sample}, \code{start_year}, \code{end_year} and
+\code{type}.}
 
-\item{annotations}{A data frame or \code{NULL}. The AVATAR Medication
-annotation file containing \code{MedLineRegimen} labels. Must contain
-columns named in \code{ann_id_col}, \code{ann_line_col}, and
-\code{ann_start_col}. \code{NULL} runs algorithm-only mode with no
-annotation coalescing. Default \code{NULL}.}
+\item{annotations}{A data frame or \code{NULL}. The AVATAR Medication file.
+Must contain the columns named in \code{ann_id_col}, \code{ann_line_col}
+and \code{ann_start_col}. Optional columns (\code{ann_stop_col},
+\code{ann_change_col}, \code{ann_surgery_col}) add stop ages, reasons for
+a change and surgery sequence. \code{NULL} runs algorithm-only mode.}
 
-\item{meta}{A data frame or \code{NULL}. Patient-level metadata
-(e.g. \code{Cluster_surv} or \code{LUAD_metadata}). Must contain
-\code{sample}. Used for: grouping variable join (\code{group_var}),
-stage extraction (\code{stage_col}), \code{AvatarKey} crosswalk for
-annotation joining, and specimen age for record-level filtering.
-Default \code{NULL}.}
+\item{meta}{A data frame or \code{NULL}. Patient-level metadata with
+\code{sample}. Used for the grouping variable, stage, the
+\code{ann_id_col} to \code{sample} crosswalk and specimen age.}
 
-\item{group_var}{Character string or \code{NULL}. Column in \code{meta}
-for group comparison (e.g. \code{"CAlevel"}). If supplied, a
-Wilcoxon / Kruskal-Wallis comparison of \code{n_lines} and
-\code{first_line_duration_months} is computed between groups.
-Default \code{NULL}.}
+\item{group_var}{Character or \code{NULL}. Column in \code{meta} for a group
+comparison of \code{n_lines} and \code{first_line_duration_months}.}
 
-\item{ann_id_col}{Character string. Patient identifier column in
-\code{annotations}. Used for the \code{AvatarKey} --- \code{sample}
-crosswalk via \code{meta}. Default \code{"AvatarKey"}.}
+\item{ann_id_col}{Character. Patient identifier in \code{annotations}.
+Default \code{"AvatarKey"}.}
 
-\item{ann_line_col}{Character string. Line annotation column in
-\code{annotations}. Default \code{"MedLineRegimen"}.}
+\item{ann_line_col}{Character. Clinician line column. Default
+\code{"MedLineRegimen"}.}
 
-\item{ann_start_col}{Character string. Treatment start age column in
-\code{annotations} (years). Used for specimen-anchored filtering of
-annotation records. Default \code{"AgeAtMedStart"}.}
+\item{ann_start_col}{Character. Treatment start age (years). Default
+\code{"AgeAtMedStart"}.}
 
-\item{gap_threshold}{Numeric. Gap in years above which consecutive
-treatment blocks are assigned to a new line. Default \code{3/52}
-(~3 weeks). PI-confirmed threshold for AVATAR data.}
+\item{gap_threshold}{Numeric, years. Used only when
+\code{line_rule = "gap"}: a gap longer than this starts a new line.
+Default \code{3/52}.}
 
-\item{continuation_types}{Character vector. Treatment types that may
-represent consolidation / adjuvant therapy rather than a true new
-line. IO-only lines containing only these types are flagged
-\code{"possible_consolidation"} in stage I---III patients. Default
-\code{"IO"}.}
+\item{continuation_types}{Character vector. Types that may represent
+consolidation; IO-only lines after line 1 in stage I-III are flagged
+\code{"possible_consolidation"}. Default \code{"IO"}.}
 
-\item{continuation_stages}{Character vector. Stage values where
-consolidation flagging is applied. Default \code{c("I","II","III")}.}
+\item{continuation_stages}{Character vector. Stages where that flag applies.
+Default \code{c("I", "II", "III")}.}
 
-\item{stage_col}{Character string or \code{NULL}. Column in \code{meta}
-containing cancer stage, used for consolidation flagging. \code{NULL}
-disables flagging. Default \code{NULL}.}
+\item{stage_col}{Character or \code{NULL}. Stage column in \code{meta}.}
 
-\item{exclude_types}{Character vector or \code{NULL}. Treatment types
-to remove from \code{timeline} before line detection. Recommended:
-\code{c("Ancillary", "Others")} to avoid short ancillary records
-triggering spurious line breaks. Default \code{NULL}.}
+\item{exclude_types}{Character vector or \code{NULL}. Types removed from
+\code{timeline} before line detection.}
 
-\item{specimen_age_col}{Character string. Column in \code{meta}
-containing specimen collection age in years. Used for specimen-
-anchored record filtering in both \code{timeline} and
-\code{annotations}. Default \code{"Age.At.Specimen.Collection"}.}
+\item{specimen_age_col}{Character. Specimen age column in \code{meta}.
+Default \code{"Age.At.Specimen.Collection"}.}
 
-\item{specimen_buffer}{Numeric. Years before specimen collection date
-to allow medication records. Records with start age earlier than
-\code{specimen_age - specimen_buffer} are dropped. Default \code{0.25}
-(3 months) --- covers the window where lung cancer treatment begins
-just before biopsy processing. Increase cautiously; large values
-risk re-introducing prior-cancer contamination.}
+\item{specimen_buffer}{Numeric, years. Records starting earlier than
+specimen age minus this are dropped. Default \code{0.25}.}
 
-\item{filter_timeline}{Logical. If \code{TRUE}, apply specimen-anchored
-filtering to \code{timeline} intervals. Set to \code{FALSE} when
-\code{timeline} uses relative time from \code{TimeSinceTreatmentStart}
-(cannot be compared to absolute specimen age). Annotation filtering
-always runs regardless of this flag. Default \code{TRUE}.}
+\item{filter_timeline}{Logical. Apply specimen filtering to
+\code{timeline}. Use \code{FALSE} for relative-time timelines. Annotation
+filtering always runs. Default \code{TRUE}.}
+
+\item{line_rule}{\code{"hierarchy"} (default) uses the EnLiST-based rules;
+\code{"gap"} uses the earlier gap algorithm with \code{gap_threshold}.}
+
+\item{follow_label}{Logical. When a clinician line number is higher than the
+current line, use it. Default \code{TRUE}.}
+
+\item{label_over_adjuvant}{Logical. Let a clinician label above 1 override
+the rule that keeps adjuvant, neoadjuvant and consolidation therapy in
+line 1. Default \code{TRUE}.}
+
+\item{fallback}{\code{"class"} (default) starts a new line when the drug
+class changes and no progression flag or label is available. This is a
+stand-in for missing progression data, not an EnLiST rule. \code{"none"}
+starts new lines only from progression flags, labels or \code{max_gap}.}
+
+\item{other_blocks}{Logical. If \code{TRUE} (default), a block flagged for
+toxicity, trial, radiation or completed treatment blocks the class-change
+fallback for the next block.}
+
+\item{max_gap}{Numeric, years. A gap longer than this between drug blocks of
+a shared class starts a new line. Default \code{Inf} (off), following
+EnLiST, which sets no time threshold. Algorithms for data without
+progression records use 28-90 days (about 0.08-0.25 years).}
+
+\item{match_tolerance}{Numeric, years. Tolerance when matching annotation
+records to treatment blocks on relative time. Default \code{4/52}, one
+grid cell.}
+
+\item{ann_change_col}{Character or \code{NULL}. Column with the reason for a
+change of treatment. Default \code{"ChangeOfTreatment"}. Ignored if absent.}
+
+\item{ann_surgery_col}{Character or \code{NULL}. Column with the systemic
+therapy and surgery sequence. Default \code{"SystemicSurgerySequence"}.
+Ignored if absent.}
+
+\item{ann_stop_col}{Character or \code{NULL}. Treatment stop age column.
+Default \code{"AgeAtMedStop"}. Ignored if absent.}
+
+\item{time_zero}{A data frame with columns \code{sample} and
+\code{start_age}, or \code{NULL}. \code{start_age} is each patient's age
+at the first treatment grid point, which is the output of
+\code{\link{tx_normalize}}; passing that output directly works. It anchors
+annotation records to the relative time scale of \code{timeline}. If
+\code{NULL} and \code{filter_timeline = TRUE} (absolute ages), time zero
+is 0. If \code{NULL} and \code{filter_timeline = FALSE} (relative
+time), each patient's earliest annotated start age is used, which is exact
+only if no earlier records were clipped or filtered.}
 }
 \value{
-A named list with four elements:
+A named list:
   \describe{
-    \item{lines}{Data frame with one row per patient -- line.
-      Columns: \code{sample}, \code{line_number}, \code{line_label},
-      \code{line_types}, \code{line_start}, \code{line_end},
-      \code{line_duration_months},
+    \item{lines}{One row per patient and line: \code{sample},
+      \code{line_number}, \code{line_label}, \code{line_types},
+      \code{line_start}, \code{line_end}, \code{line_duration_months},
       \code{line_source} (\code{"annotated"} or \code{"computed"}),
-      \code{line_flag} (\code{"confirmed"} or
-      \code{"possible_consolidation"}).}
-    \item{patient_summary}{Data frame with one row per patient.
-      Columns: \code{sample}, \code{n_lines}, \code{max_line},
-      \code{first_line_label}, \code{first_line_types},
-      \code{first_line_duration_months},
+      \code{line_reason} (why the line began: \code{"first"},
+      \code{"progression"}, \code{"label"}, \code{"class_change"},
+      \code{"gap"}), \code{line_flag}.}
+    \item{patient_summary}{One row per patient: \code{n_lines},
+      \code{max_line}, \code{n_lines_observed} (lines actually seen, not
+      counting skipped clinician line numbers), \code{first_line_label},
+      \code{first_line_types}, \code{first_line_duration_months},
       \code{n_possible_consolidation}.}
-    \item{group_comparison}{Data frame of Wilcoxon / Kruskal-Wallis
-      test results by \code{group_var} for \code{n_lines} and
-      \code{first_line_duration_months}. \code{NULL} if \code{group_var}
-      is not supplied.}
-    \item{params}{Named list recording all function settings for
-      reproducibility.}
+    \item{group_comparison}{Test results by \code{group_var}, or
+      \code{NULL}.}
+    \item{params}{All settings, for reproducibility.}
   }
-  Returns a list with an empty \code{lines} data frame and a warning
-  if no lines are detected.
+  An empty \code{lines} data frame and a warning are returned when no lines
+  are detected.
 }
 \description{
-Identifies lines of therapy for each patient by combining
-clinician-annotated \code{MedLineRegimen} labels (where available and
-non-Unknown) with a gap-based algorithm for unannotated records.
-Applies specimen-anchored record filtering to remove prior-cancer drug
-contamination from the AVATAR registry before any line detection.
+Assigns lines of therapy to each patient from a treatment timeline. The
+default rules (\code{line_rule = "hierarchy"}) follow the ESMO EnLiST
+framework (Saini et al., Ann Oncol 2026;37:608-623) and clinical
+line-of-therapy rules, with a drug-class fallback where progression is not
+recorded.
+The earlier gap-based algorithm is kept as \code{line_rule = "gap"}.
+Specimen-anchored record filtering removes prior-cancer drug records before
+any line detection.
 }
 \details{
-\strong{Specimen-anchored record filtering:} AVATAR captures all
-medications across a patient's lifetime, including drugs for prior
-cancers. Records are filtered at the individual record level --- any
-record with start age earlier than
-\code{specimen_age - specimen_buffer} is dropped. This removes
-prior-cancer contamination (e.g. Letrozole for breast cancer) without
-excluding any patients from the cohort.
+\strong{Rules (hierarchy).} For each treatment block, in order: adjuvant,
+neoadjuvant and consolidation therapy stay in line 1; a record flagged "due
+to progression" makes the next drug block a new line; toxicity, trial,
+radiation and completed treatment do not start a line; a clinician line
+number higher than the current line is followed; with no flag and no label a
+change of drug class starts a new line (\code{fallback = "class"}) and a
+same-class switch stays in the line; an optional gap rule applies last.
+Drug classes are Chemo, IO, Small_Molecule, Targeted and Hormone. Radiation
+alone never starts a line.
 
-\strong{Coalesce logic:} For each patient, if a non-Unknown
-\code{MedLineRegimen} annotation exists after filtering, it overrides
-the algorithm-computed label for line 1. Subsequent lines rely on the
-gap algorithm. Line 1 is the only line that can be annotation-coalesced
---- higher lines are always algorithm-derived.
+\strong{Not implemented.} Early-stage and advanced-stage lines are not
+numbered separately (EnLiST eLoT and aLoT), modified lines are not recorded
+separately, and an adjuvant block without a clinician label stays in line 1
+because planned and reactive adjuvant changes cannot be told apart.
 
-\strong{Consolidation flagging:} IO-only lines after line 1 in stage
-I---III patients are flagged \code{"possible_consolidation"} and must be
-reviewed by the PI before counting as true new therapy lines. These
-likely represent durvalumab consolidation or adjuvant pembrolizumab.
+\strong{Specimen-anchored filtering.} AVATAR records all medications over a
+patient's life. Records starting earlier than
+\code{specimen_age - specimen_buffer} are dropped at the record level, which
+removes prior-cancer drugs without excluding patients.
 
-\strong{filter_timeline = FALSE:} Use this when \code{timeline} was
-produced from \code{tx_intervals()} with relative
-\code{TimeSinceTreatmentStart} values. These cannot be compared to
-absolute \code{AgeAtMedStart} values and the filter would drop all
-records. Annotation filtering still runs.
+\strong{Time zero.} In hierarchy mode annotation records must be on the same
+clock as \code{timeline}. With \code{filter_timeline = TRUE} the timeline
+is in absolute ages and records are used as they are. With
+\code{filter_timeline = FALSE} the timeline is relative
+(\code{TimeSinceTreatmentStart}); supply \code{time_zero} (the
+\code{start_age} of \code{tx_normalize()}) for exact alignment, or the
+earliest annotated start age is used.
 }
 \examples{
 set.seed(42)

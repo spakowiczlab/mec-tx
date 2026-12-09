@@ -1,0 +1,1415 @@
+---
+title: "MEC-TX workflow: lines of therapy, trajectory clustering and choosing k"
+author: "Dipankor Dhrubo"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{MEC-TX workflow: lines of therapy, trajectory clustering and choosing k}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(
+  echo = TRUE,
+  message = FALSE,
+  warning = FALSE,
+  collapse = TRUE,
+  comment = "#>",
+  fig.align = "center"
+)
+library(mectx)
+```
+
+# Overview
+
+MEC-TX (MEchanistic Clustering - Treatment eXposure) turns raw medication
+records into treatment timelines, groups patients by treatment trajectory, and
+supports survival and biomarker analyses within the groups. This vignette
+covers the whole workflow, from a raw medication table to treatment-specific
+survival analyses, in five parts. Where a step needs a full cohort, the code is
+shown but not run; everything else runs on **simulated data**, so the vignette
+builds anywhere.
+
+1. **The workflow from raw data to clusters**: preparing the metadata, then
+   `tx_normalize()`, `tx_intervals()` and `tx_cluster_surv()`, with how to read
+   the result of each step.
+2. **Choosing a clustering method and k** with `select_optimal_clustering()`,
+   including the optional sequence-aware distances
+   (`build_sequences_from_encoded()`, `build_distance_matrix()`).
+3. **Before testing clusters**: how to check that a survival model has enough
+   events for the covariates you plan to include.
+4. **Using the clusters**: treatment-specific survival and biomarker analyses,
+   and how to read and report each result.
+5. **Lines of therapy** with `tx_lines()`: a supporting tool for describing the
+   order of treatment. It is not needed for Parts 1 to 4.
+
+| Step | Function | The question it answers | Output |
+|---|---|---|---|
+| 1 | `tx_normalize()` | What exactly did each patient receive, and when, once drug names and dates are standardised? | Cleaned, classified medication timeline on a time grid |
+| 2 | `tx_intervals()` | Over which time spans was each type of treatment given? | Treatment intervals (`sample`, `start_year`, `end_year`, `type`) |
+| 3 | `tx_cluster_surv()` | Do patients fall into distinct treatment-trajectory groups, and are those groups associated with survival? | Cluster assignments for a range of k, with survival tests |
+| 4 | `select_optimal_clustering()` | Which grouping method and number of groups gives clusters that are usable, reproducible and clinically coherent? | Selected method and k, with diagnostics |
+| 5 | Events-per-variable check | Does a survival model have enough events to support the covariates I want to include? | A number to report, and a decision about the model |
+| 6 | `tx_compare_groups()`, `tx_focus_dt()`, `tx_pooled_analysis()`, `dominant_exclusive()` | Does the effect of an exposure or biomarker group on survival depend on the treatment context? | Hazard ratios, Kaplan-Meier curves and forest plots by treatment context |
+| 7 (supporting) | `tx_lines()` | In what order did the treatments happen: how many lines of therapy did each patient have, and what was the first line? | Lines of therapy per patient |
+
+Part 1 walks through steps 1 to 3, Part 2 covers step 4, Part 3 covers step
+5, Part 4 covers step 6 and Part 5 covers step 7.
+
+**How the steps connect.** Steps 1 and 2 describe *what* was given and
+*when*. Steps 3 and 4 ask whether patients group by their *whole trajectory*,
+and which grouping to trust. Step 5 protects the analyses that follow, such as
+testing a biomarker within a cluster, from conclusions that the data cannot
+support. Step 6 asks whether an effect depends on the treatment context. Step
+7 describes the *order* of treatment, for questions that need a line count or
+a first-line definition.
+
+# Part 1: The workflow from raw data to clusters
+
+## The question this answers
+
+*How do I get from a raw medication table to treatment-trajectory clusters that
+I can analyse?*
+
+The pipeline has four steps. Each one produces an object that the next step
+reads, and each one has a result you should look at before moving on:
+
+| Step | Function | You pass in | You get back |
+|---|---|---|---|
+| 0 | (your own code) | Raw metadata | One clean row per patient, with a survival time, a status and a grouping variable |
+| 1 | `tx_normalize()` | The medication table | A standardised, classified timeline on a time grid |
+| 2 | `tx_intervals()` | The normalised timeline | Treatment intervals per patient |
+| 3 | `tx_cluster_surv()` | Metadata and the normalised timeline | Cluster assignments for a range of k, each tested for survival association |
+
+## What you need
+
+Two tables:
+
+- **A medication table**, one row per medication record, with the patient
+  identifier (`sample`), the drug (`Medication`), its treatment class
+  (`treatment_group`), the start and stop ages of the record, the age at
+  specimen collection and the survival information. The simulated table below
+  shows the columns used in these examples.
+- **A metadata table**, one row per patient, with a survival time, an event
+  status, the grouping variable you want to study (a biomarker or exposure
+  group) and any covariates you plan to adjust for.
+
+## A small simulated cohort to run the steps on
+
+The simulated cohort has six patients, each with three medication records. It
+is the same cohort as in the `tx_lines()` help page. It is small, but it is
+enough to run Steps 1 and 2 and to see what they return.
+
+```{r sim-cohort}
+n <- 6
+spec_ages <- seq(55, 80, by = 5)
+tx_types <- list(
+  c("Chemo", "IO", "Radiation"),
+  c("Chemo", "Targeted", "Others"),
+  c("IO", "Radiation", "Chemo"),
+  c("Targeted", "Chemo", "IO"),
+  c("Radiation", "Others", "Chemo"),
+  c("IO", "Targeted", "Chemo")
+)
+med_data <- do.call(rbind, lapply(seq_len(n), function(i) {
+  data.frame(
+    sample                     = paste0("P", i),
+    Age.At.Specimen.Collection = spec_ages[i],
+    AgeAtLastContact           = spec_ages[i] + 3,
+    diagsurvtime               = 3,
+    Status                     = i %% 2L,
+    Medication                 = c("DrugA", "DrugB", "DrugC"),
+    treatment_group            = tx_types[[i]],
+    AgeAtMedStart              = spec_ages[i] + c(0.1, 0.5, 1.0),
+    AgeAtMedStop               = spec_ages[i] + c(0.4, 0.9, 1.3),
+    AgeAtTreatmentStart.mod    = spec_ages[i] + c(0.1, 0.5, 1.0),
+    stringsAsFactors           = FALSE
+  )
+}))
+meta <- data.frame(
+  sample       = paste0("P", seq_len(n)),
+  diagsurvtime = rep(3, n),
+  Status       = seq_len(n) %% 2L,
+  CAlevel      = rep(c("High", "Low"), n / 2),
+  stringsAsFactors = FALSE
+)
+
+head(med_data[, c("sample", "Medication", "treatment_group",
+                  "AgeAtMedStart", "AgeAtMedStop")])
+```
+
+## Step 0: Load and prepare the metadata
+
+Load your medication and metadata tables, then make the metadata one clean row
+per patient. These chunks are not run here because they read your own files.
+
+```{r workflow-load, eval=FALSE}
+med_data <- readRDS("path/to/medication_data.rds")
+metadata <- readr::read_csv("path/to/metadata.csv", show_col_types = FALSE)
+
+cat(sprintf("Medication data: %d records from %d patients\n",
+            nrow(med_data), dplyr::n_distinct(med_data$sample)))
+cat(sprintf("Metadata: %d patients, %d variables\n",
+            nrow(metadata), ncol(metadata)))
+```
+
+Several points need care when preparing the metadata:
+
+1. **One row per patient.** If a patient appears more than once (for example,
+   several samples), keep one row and say which: here, the highest stage.
+2. **Standardise the variables you will use.** Put stage in a fixed order,
+   and make the grouping variable a factor with an explicit **reference level**
+   (here `Low`), because the hazard ratio is reported for the other level
+   relative to the reference.
+3. **Look at the distributions** before going on. A grouping variable with a
+   tiny group, or a stage with a single patient, will limit every later
+   analysis.
+
+```{r workflow-clean, eval=FALSE}
+stage_order <- c("Stage I", "Stage II", "Stage III", "Stage IV")  # your data
+
+metadata <- metadata %>%
+  mutate(Stage = factor(Stage, levels = stage_order, ordered = TRUE)) %>%
+  arrange(sample, desc(Stage)) %>%        # highest stage first ...
+  distinct(sample, .keep_all = TRUE) %>%  # ... then keep one row per patient
+  mutate(Stage   = gsub("Stage ", "", Stage),
+         CAlevel = factor(candida, levels = c("Low", "High"))) %>%
+  select(-candida)
+
+table(metadata$Stage,   useNA = "ifany")
+table(metadata$CAlevel, useNA = "ifany")
+```
+
+**How to read it.** Check that the stage table has the stages you expect and
+that the grouping table has enough patients in each level. As a rough guide,
+the later models need several events in each group, so a group of a handful of
+patients will rarely support a treatment-specific analysis (see Part 3).
+
+## Step 1: Normalize the treatment timeline
+
+**Function:** `tx_normalize()`
+
+**Purpose:** standardise medication names, validate dates, convert to a
+relative time scale (years since the first treatment) and classify each
+treatment into a canonical group (Chemo, IO, Radiation, Targeted and so on).
+The `grid_weeks` argument sets the time-grid step (4 weeks in the examples
+that follow).
+
+On a real cohort:
+
+```{r workflow-normalize-real, eval=FALSE}
+timeline_long_norm <- tx_normalize(med_data = med_data, grid_weeks = 4)
+
+nrow(timeline_long_norm)
+dplyr::n_distinct(timeline_long_norm$sample)
+table(timeline_long_norm$treatment_group, useNA = "ifany")
+```
+
+On the simulated cohort:
+
+```{r workflow-normalize}
+norm <- tx_normalize(med_data)
+head(norm)
+table(norm$treatment_group, useNA = "ifany")
+```
+
+**What you get.** Medication dates converted to time since the first
+treatment, each record assigned to a canonical treatment group, and a regular
+time grid.
+
+**How to read it.**
+
+- **The treatment-group table** shows how many records fall in each class.
+  Check that the classes make sense for the disease. If many records land in
+  `Others`, drugs are going unclassified and should be checked in the
+  medication table.
+- **Patient counts.** Compare the number of patients before and after. A large
+  drop means many patients had no usable treatment records, so find out why
+  before going on.
+- **Time starts at the first treatment.** Later steps and plots use time since
+  the first treatment, not calendar age.
+
+## Step 2: Create treatment intervals
+
+**Function:** `tx_intervals()`
+
+**Purpose:** turn the normalised timeline into treatment intervals: for each
+patient, the time spans during which each type of treatment was given. The
+`drop_types` argument removes types you do not want in the analysis (here
+`Ancillary` and `Others`, the supportive and unclassified drugs), and
+`horizon_years` limits the window to the first years after treatment starts.
+
+On a real cohort:
+
+```{r workflow-intervals-real, eval=FALSE}
+timeline_long_intv <- tx_intervals(
+  df = timeline_long_norm,
+  drop_types = c("Ancillary", "Others"),
+  horizon_years = 5
+)
+```
+
+On the simulated cohort:
+
+```{r workflow-intervals}
+intervals <- tx_intervals(norm)
+head(intervals)
+```
+
+**How to read it.** Each row is one treatment interval, with the patient
+(`sample`), the start and end of the interval (`start_year`, `end_year`) and
+the treatment `type`. `tx_lines()` and the timeline plots read this object
+directly. Check that the types listed are the ones you meant to keep, and that
+patients you expect to have treatment appear.
+
+## Step 3: Cluster patients by treatment trajectory
+
+**Function:** `tx_cluster_surv()`
+
+**Purpose:** group patients by their treatment trajectory with k-means for a
+range of k, then test each clustering for association with survival. You name
+the survival time and status columns of the metadata.
+
+```{r workflow-cluster, eval=FALSE}
+res_clust <- tx_cluster_surv(
+  metadata,
+  timeline_long_norm,
+  surv_time_col = "diagsurvtime",
+  status_col    = "Status",
+  k_range       = 3:20,
+  seed          = 42
+)
+
+Cluster_surv <- res_clust$Cluster_surv
+head(Cluster_surv[, c("sample", "Cluster_k3", "Cluster_k4")])
+```
+
+**What you get.** A list. The parts used later are:
+
+| Element | Contents |
+|---|---|
+| `Cluster_surv` | One row per patient with the metadata and one column per k (`Cluster_k3` through `Cluster_k20`) |
+| `X` | The feature matrix that was clustered, one row per patient |
+| `treatment_encoded` | The binary treatment-by-time-window encoding, used for the sequence-aware distances in Part 2 |
+
+**How to read it.**
+
+- **Cluster columns.** `Cluster_k8` holds each patient's cluster when the
+  patients are split into 8 groups. Tabulate it to see the group sizes.
+- **Do not choose k from the survival tests.** The survival association was
+  tested at every k from 3 to 20; choosing the k with the smallest p-value is
+  a multiple-testing trap, and it says nothing about whether the clusters are
+  stable or usable. Choose k with the criteria in Part 2.
+- **Seed.** Use the same `seed` and `k_range` when you rerun. The clustering
+  depends on the random state and on the full `k_range`.
+
+## What you have after Part 1
+
+| Object | What it is | Used in |
+|---|---|---|
+| `metadata` | One clean row per patient | Step 3 and the survival analyses |
+| `timeline_long_norm` | Classified timeline on a time grid | `tx_cluster_surv()` |
+| `timeline_long_intv` | Treatment intervals | Timelines and treatment-specific analyses (Part 4) |
+| `res_clust`, `Cluster_surv` | Clusters for k = 3 to 20 | Part 2 (choosing k) and Part 4 |
+
+# Part 2: Choosing a clustering method and k
+
+## The question this answers
+
+*Which way of grouping patients by treatment trajectory, and how many groups,
+should I trust and carry into downstream analysis?*
+
+Clustering will always return groups. Different algorithms and different
+numbers of clusters give different groups, and choosing by eye from a series
+of plots is hard to defend and hard to repeat. `select_optimal_clustering()`
+replaces that choice with explicit rules, so that the same inputs always give
+the same answer and the reasoning can be reported.
+
+The groups you choose are the foundation of everything that follows (survival
+comparisons, biomarker tests within a cluster), so the selection has to
+protect against three practical failures: a clustering that does not contain
+a group you need to analyse, a clustering with groups too small to analyse,
+and a clustering that would change if you resampled the same patients.
+
+## The workflow on a real cohort
+
+On a real cohort, the steps are as follows. They are shown without evaluation
+here because they need a full cohort and take time (the sequence distances in
+particular).
+
+```{r kselect-workflow, eval=FALSE}
+# 1. Cluster patients by treatment trajectory for a range of k
+res_clust <- tx_cluster_surv(
+  metadata, timeline_long_norm,
+  surv_time_col = "diagsurvtime", status_col = "Status",
+  k_range = 3:20, seed = 42
+)
+
+# 2. Treatment segments and each patient's dominant treatment type
+segs     <- prep_segs(timeline_long_intv, horizon_years = 5)
+share_df <- treatment_shares(segs)
+
+# 3. Optional: sequence-aware distances (one-time step per dataset;
+#    TWED can take a long time on a large cohort, so save the results)
+sequences <- build_sequences_from_encoded(res_clust$treatment_encoded,
+                                          rownames(res_clust$X))
+dtw_dist  <- build_distance_matrix(sequences, method = "dtw")
+twed_dist <- build_distance_matrix(sequences, method = "twed")
+
+# 4. Compare methods and k
+k_result <- select_optimal_clustering(
+  X = res_clust$X, sample_ids = rownames(res_clust$X),
+  share_df = share_df, segs_prep = segs,
+  k_range = 8:15, required_types = c("Chemo", "Radiation", "IO"),
+  Cluster_surv = res_clust$Cluster_surv,
+  distance_based_candidates = list(
+    dtw_pam  = list(dist_matrix = dtw_dist,  algorithm = "pam"),
+    twed_pam = list(dist_matrix = twed_dist, algorithm = "pam")
+  ),
+  min_cluster_size = 8,
+  attach_all_method_columns = TRUE,
+  compute_similarity_scores = TRUE
+)
+```
+
+## What the selection does
+
+`select_optimal_clustering()` answers two questions at once: which algorithm
+suits the data, and which k is best within it. It compares k-means, a Gaussian
+mixture (GMM), Ward and complete-linkage hierarchical clustering, PAM
+(k-medoids) and spectral clustering, plus any distance-based candidates you
+supply. Three criteria apply, in order of priority:
+
+1. **Coverage** (hard constraint). Each type in `required_types` must be the
+   dominant type of at least one cluster. A method and k that fails is
+   disqualified. A tie for the top type counts for each tied type.
+2. **Minimum cluster size** (hard constraint). No cluster may have fewer than
+   `min_cluster_size` patients. One undersized cluster excludes the whole
+   (method, k) combination.
+3. **Stability and homogeneity** (composite score among the survivors).
+   Stability is the bootstrap adjusted Rand index. Homogeneity is the share of
+   (cluster, treatment type) tests in which treatment duration is more uniform
+   than expected by chance (permutation test, FDR-corrected). If you supply
+   `pathway_dist_matrix`, pathway-shape homogeneity is averaged in as well.
+
+The **method** is chosen by comparing each method's best raw ARI plus best raw
+homogeneity (these are on a common scale across methods). The **k** within the
+chosen method is chosen by the composite score, then checked with a sensitivity
+analysis across a grid of weights.
+
+## What each criterion protects against
+
+| Criterion | In plain words | What goes wrong without it |
+|---|---|---|
+| Coverage | Every treatment type you need to study is the dominant treatment of at least one cluster | A clustering in which, say, no cluster is radiation-dominant cannot support a radiation-specific analysis |
+| Minimum cluster size | Every cluster has enough patients to analyse | A cluster of 7 patients can make a survival model fail outright (complete separation, hazard ratios in the thousands) |
+| Stability (adjusted Rand index, ARI) | If you resample the patients, are the same patients grouped together again? ARI is 1 when the groupings are identical and about 0 when they agree no more than chance | A clustering that reshuffles on resampling reflects noise, not structure |
+| Homogeneity | Within a cluster, do patients with the same dominant treatment have similar treatment durations (and, with `pathway_dist_matrix`, similar pathway shapes), more than a random group of the same size would? | A cluster can be stable and still lump together very different treatment courses |
+
+Coverage and size are *pass or fail*. Stability and homogeneity are *scores*
+used to rank what passes. A method that fails either pass-or-fail criterion at
+every k cannot be selected, however good its scores look elsewhere.
+
+## A worked example on simulated data
+
+The simulated cohort below has three planted groups, each dominated by one
+treatment type. Real data are rarely this clean; the point is to show the
+inputs and outputs.
+
+```{r kselect-toy-data}
+set.seed(1)
+grp     <- rep(c("Chemo", "Radiation", "IO"), each = 20)
+idx     <- rep(1:3, each = 20)
+centers <- rbind(c(0, 0), c(10, 0), c(0, 10))
+ids     <- sprintf("S%03d", seq_along(idx))
+
+X <- centers[idx, ] + matrix(rnorm(length(idx) * 2, sd = 0.5), ncol = 2)
+rownames(X) <- ids
+
+# dominant treatment type per patient
+share_df <- data.frame(sample = ids, dom_type_tx = grp,
+                       stringsAsFactors = FALSE)
+# treatment segments: sample, type, start (t0) and end (t1) in years
+segs_prep <- data.frame(sample = ids, type = grp, t0 = 0,
+                        t1 = runif(length(ids), 0.5, 2),
+                        stringsAsFactors = FALSE)
+```
+
+The inputs are:
+
+| Argument | What it must contain |
+|---|---|
+| `X` | One row per patient; the feature matrix used for clustering |
+| `sample_ids` | Sample IDs, one per row of `X` |
+| `share_df` | Columns `sample` and `dom_type_tx` |
+| `segs_prep` | Columns `sample`, `type`, `t0`, `t1` (segments in years) |
+
+To keep this example fast, two candidate algorithms are supplied through
+`methods`. Each is a function of `(X, k)` that returns cluster labels in the
+row order of `X`.
+
+```{r kselect-toy-run}
+my_methods <- list(
+  kmeans = function(X, k) stats::kmeans(X, centers = k, nstart = 5)$cluster,
+  pam    = function(X, k) cluster::pam(X, k = k)$clustering
+)
+
+k_res <- select_optimal_clustering(
+  X = X, sample_ids = ids,
+  share_df = share_df, segs_prep = segs_prep,
+  k_range = 3:4,
+  methods = my_methods,
+  min_cluster_size = 5, min_n = 5,
+  n_perm_homog = 50, ari_boot = 10,
+  verbose = FALSE
+)
+
+k_res$summary_statement
+k_res$method_summary
+```
+
+With `verbose = TRUE` (the default), the function also prints the full results
+table, the method comparison, the composite scores and the sensitivity
+analysis as it runs.
+
+## Reading the result
+
+| Element | Use it for |
+|---|---|
+| `selected_method`, `selected_k` | The winning algorithm and number of clusters |
+| `winning_cluster_labels` | A named vector (names are sample IDs) to carry into downstream analysis |
+| `summary_statement` | One reportable sentence |
+| `method_summary` | Best raw ARI and homogeneity per method: the table that compares methods fairly |
+| `all_results` | Every method and k with `coverage_ok`, `size_ok`, `mean_ari`, `homogeneity_rate` |
+| `eligible` | The (method, k) rows that passed both constraints, with z-scores and composite score |
+| `sensitivity_table`, `win_summary` | Whether the chosen k holds across weightings of stability versus homogeneity |
+| `Cluster_surv_all_methods` | `NULL` unless `attach_all_method_columns = TRUE`: a copy of `Cluster_surv` with one column per method |
+| `similarity_scores` | `NULL` unless `compute_similarity_scores = TRUE` |
+
+Use the labels directly; do not regenerate the clustering:
+
+```{r kselect-labels}
+head(k_res$winning_cluster_labels)
+table(k_res$winning_cluster_labels, grp)
+k_res$win_summary
+```
+
+Do not re-run the winning algorithm yourself to obtain labels. Only k-means has
+a reproducible production path through `tx_cluster_surv()`; for any other
+winner, `winning_cluster_labels` is the clustering that was actually evaluated.
+
+## Judging whether the answer is trustworthy
+
+The function always returns a winner when anything is eligible. Whether the
+winner is convincing is for you to judge. Check:
+
+1. **How far ahead the winner is.** In `method_summary`, compare the best ARI
+   and best homogeneity of the top method with the next one. A narrow lead
+   means the choice of method matters little.
+2. **How stable the k choice is.** `win_summary` counts how many of the 11
+   stability-versus-homogeneity weightings pick each k. A k that wins most
+   of them is a robust choice; if the winner changes from weighting to
+   weighting, say so.
+3. **How many k were eligible.** `n_eligible_k` in `method_summary` shows how
+   many k passed the hard constraints for each method. A method that is
+   eligible at one k only gives little to compare.
+4. **Whether the stability is real.** Mean ARI near 0 means the clusters do
+   not reproduce on resampling; do not build analyses on them.
+5. **Whether the winner depends on a very low `min_cluster_size`.** If a
+   method wins only at a small minimum size, it probably does so by forming a
+   cluster too small to use. See the next section.
+
+**What to do with the result.** Carry `winning_cluster_labels` forward as the
+cluster assignment for downstream work (timelines by cluster, survival
+comparisons, biomarker tests). Report the method, k, `min_cluster_size`,
+`k_range` and the `summary_statement`. Before testing anything within the
+clusters, run the events-per-variable check in Part 3.
+
+## Setting `min_cluster_size`
+
+The default of 8 comes from the MEC-TX validation work, where a 7-patient
+group produced complete separation in a Cox model. Do not assume 8 suits a new
+dataset. To set it for your own data:
+
+1. Run once with a low value such as 3. This shows which methods find
+   structure at all, ignoring practical usability.
+2. Fit the downstream models you intend to run on the clusters, and check where
+   they begin to break down (for example hazard ratios in the thousands, or a
+   p-value near 1 from complete separation).
+3. Set `min_cluster_size` from that evidence and rerun.
+
+Methods that win only at a very low value usually do so by producing at least
+one cluster too small to use.
+
+## Sequence-aware candidates
+
+DTW and TWED compare each patient's whole ordered treatment sequence, including
+gaps, instead of a flat feature matrix. A 3-week gap and an 8-month gap become
+different numbers of consecutive "None" tokens, so both distances are sensitive
+to gap length. The distances are built in two steps:
+
+1. `build_sequences_from_encoded()` converts the encoded weekly grid
+   (`treatment_encoded` from `tx_cluster_surv()`, with columns such as
+   `Week4_000_Chemo`) into one ordered token sequence per patient.
+2. `build_distance_matrix()` computes all pairwise distances.
+
+```{r seq-toy}
+enc <- data.frame(
+  sample          = c("A", "B", "C"),
+  Week4_000_Chemo = c(1, 1, 0), Week4_000_IO = c(0, 0, 0),
+  Week4_001_Chemo = c(1, 0, 0), Week4_001_IO = c(0, 0, 1),
+  Week4_002_Chemo = c(0, 0, 0), Week4_002_IO = c(0, 1, 1)
+)
+
+seqs <- build_sequences_from_encoded(enc, c("A", "B", "C"))
+seqs$A$tokens
+seqs$B$tokens
+
+build_distance_matrix(seqs, method = "dtw")
+build_distance_matrix(seqs, method = "twed", nu = 0.001, lambda = 1)
+```
+
+For TWED, `nu` weights timing mismatches and `lambda` is the fixed penalty per
+insertion or deletion. A larger distance means two pathways are less alike.
+Building the matrix is a pure-R computation over every pair of patients, so on a
+large cohort it can take a long time: build it once per dataset and save it.
+
+A distance matrix is then supplied to `select_optimal_clustering()` as a
+candidate, paired with either PAM or hierarchical clustering. The same matrix
+can also be given as `pathway_dist_matrix`, so that every method, not only the
+distance-based ones, is also scored on pathway similarity. The example below
+uses the Euclidean distance on the toy data as a stand-in:
+
+```{r kselect-distance-candidate}
+D <- as.matrix(stats::dist(X))   # dimnames are the sample IDs
+
+k_res2 <- select_optimal_clustering(
+  X = X, sample_ids = ids,
+  share_df = share_df, segs_prep = segs_prep,
+  k_range = 3,
+  methods = my_methods["kmeans"],
+  distance_based_candidates = list(
+    euc_pam    = list(dist_matrix = D, algorithm = "pam"),
+    euc_hclust = list(dist_matrix = D, algorithm = "hclust")
+  ),
+  min_cluster_size = 5, min_n = 5,
+  n_perm_homog = 50, ari_boot = 10,
+  verbose = FALSE
+)
+k_res2$method_summary
+```
+
+Each distance-based candidate is stability-tested with its own algorithm, so
+the choice of distance and the choice of algorithm are evaluated separately.
+
+## Practical notes
+
+- **Packages.** GMM uses `mclust` and the pairing with PAM uses `cluster`; both
+  are installed with `mectx`. Spectral clustering needs `kernlab`
+  (suggested). If it is not installed, spectral clustering is skipped with a
+  warning.
+- **Reproducibility.** Every clustering is fitted with a fixed seed, so a rerun
+  with the same inputs gives the same result.
+- **Run time.** Each eligible (method, k) combination is refitted `ari_boot`
+  times and tested with `n_perm_homog` permutations. For a first look, lower
+  `ari_boot` and `n_perm_homog`; for reported results use the defaults (50 and
+  200).
+- **When nothing is eligible.** The function stops with "no method/k
+  combination satisfied both hard constraints". Check `min_cluster_size`, the
+  `k_range`, and that the sample IDs in `share_df` match those in `X`.
+- **Ties.** A tie for the dominant type in a cluster counts as dominance for
+  each tied type. On real data exact ties are rare.
+
+# Part 3: Before testing clusters - events per variable
+
+## The question this answers
+
+*Does this survival model have enough events to support the covariates I want
+to include?*
+
+A model estimates one coefficient per covariate (more for categorical ones),
+and each coefficient needs events to be estimated from. When there are too few
+events for the number of coefficients, hazard ratios become unstable,
+exaggerated or infinite, and confidence intervals become wide or meaningless.
+This is the same problem as the undersized cluster in Part 2, seen from the
+model's side. The check takes seconds, and it tells you before fitting whether
+to trust the result.
+
+**Run it** for every model you fit within a cluster or treatment context,
+because the number of events shrinks as you subset. **Report it** next to the
+hazard ratio.
+
+Once clusters are chosen, the next step is usually a survival model per
+cluster or treatment context, with several covariates. A model with too many
+covariates for its number of events gives unstable or exaggerated estimates.
+Check this **before** fitting, and report it.
+
+## What to count
+
+- **Events**, not patients. For a survival outcome this is the number of
+  deaths (or progressions) among the patients in the model. For a binary
+  outcome it is the smaller of the two outcome groups.
+- **Variables**, meaning the number of model coefficients, not the number of
+  columns in your data. A categorical covariate with four levels adds three
+  coefficients.
+
+Events per variable (EPV) is the ratio.
+
+```{r epv-toy}
+set.seed(2)
+d <- data.frame(
+  time    = rexp(60, 0.1),
+  status  = rbinom(60, 1, 0.25),
+  CAlevel = factor(sample(c("Low", "High"), 60, replace = TRUE),
+                   levels = c("Low", "High")),
+  stage   = factor(sample(c("I", "II", "III", "IV"), 60, replace = TRUE)),
+  age     = round(rnorm(60, 62, 8))
+)
+
+n_events <- sum(d$status == 1)
+n_coef   <- ncol(model.matrix(~ CAlevel + stage + age, d)) - 1   # no intercept
+c(events = n_events, coefficients = n_coef, EPV = round(n_events / n_coef, 1))
+```
+
+## How to read it
+
+EPV of 10 or more is a common screening heuristic (Peduzzi et al., 1996), but
+it is a rule of thumb, not a law. Later simulation work found that the rule is
+conservative in some settings (Vittinghoff and McCulloch, 2007), and
+sample-size criteria that do not rely on it have been proposed (Riley et al.,
+2019). Treat the number as a flag:
+
+| EPV | Suggested reading |
+|---|---|
+| 10 or more | Usually adequate for the number of covariates |
+| Between 5 and 10 | Interpret with care; report the EPV |
+| Below 5 | Reduce the model or treat the result as hypothesis-generating |
+
+`tx_pooled_analysis()` has a `min_epv` argument that applies a floor of this
+kind. A floor of 3, as used in some exploratory analyses, is a lenient minimum
+to keep a model from failing outright; it does not make the estimates stable.
+
+## What to do when EPV is low
+
+1. Drop covariates that are not needed for the question (keep the exposure
+   and the strongest confounders).
+2. Collapse sparse categories (for example stages I and II).
+3. Merge small clusters, or restrict to clusters that meet
+   `min_cluster_size`.
+4. Use a penalised model.
+5. Report the result as exploratory, and say that EPV was low.
+
+# Part 4: Using the clusters - treatment-specific analyses
+
+The code in this part needs a full cohort, so the chunks are shown but not
+run. They assume the objects built in the earlier steps (`Cluster_surv`,
+`timeline_long_intv`, `segs`) and a binary grouping variable, which the
+examples call `CAlevel` (the original application used the level of
+intratumoral *Candida albicans*). Replace it with your own exposure or
+biomarker group. The covariates named in `cox_covars` must be columns of your
+`Cluster_surv`.
+
+```{r part4-setup, eval=FALSE}
+library(dplyr)
+library(ggplot2)
+library(survival)
+library(broom)
+library(patchwork)
+library(forcats)
+
+out_dir <- "path/to/your/output"   # figures are saved here
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+```
+
+## The question this answers
+
+*Does the effect of my exposure or biomarker group on survival depend on the
+treatment the patient received?*
+
+The framework is built on the idea that an effect may be **treatment-
+dependent**. A group difference that is strong in chemotherapy patients can be
+absent in radiation patients, or can depend on the order and overlap of
+treatments. A single pooled hazard ratio hides that. The analyses below look
+at the effect within each treatment context, which is what the clusters from
+Part 2 make possible.
+
+## Step 1: A baseline across everyone
+
+`tx_compare_groups()` tests the group against survival across the whole
+cohort. This is the reference that the treatment-specific results are compared
+with.
+
+```{r part4-overall, eval=FALSE}
+res_overall <- tx_compare_groups(
+  Cluster_surv,
+  "CAlevel",
+  cox_covars = c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt"),
+  title = "Overall survival by CAlevel (all patients)"
+)
+
+res_overall$forest   # Cox results
+res_overall$km       # Kaplan-Meier curves
+```
+
+**How to read it.**
+
+- **Forest plot.** It shows the hazard ratio (HR) for each covariate, with its
+  95% confidence interval, from a Cox model. The row of interest is the
+  grouping variable. With `Low` as the reference level, an HR above 1 means a
+  higher hazard of death in the `High` group than in the `Low` group, after
+  adjusting for the other covariates; an HR below 1 means a lower hazard.
+- **The interval.** If the 95% interval includes 1, the data are compatible
+  with no difference. A wide interval means the estimate is imprecise,
+  usually because there are few events.
+- **Kaplan-Meier curves.** They show unadjusted survival by group. Separation
+  of the curves, and any p-value shown, describe the unadjusted difference.
+  If the unadjusted and adjusted pictures disagree, the covariates are doing
+  real work, so report both.
+- **Use it as the reference.** Every treatment-specific result below is read
+  against this overall result.
+
+## Step 2: Look at the timelines for each k
+
+Plot the treatment timeline for every cluster at every k, then **read them
+before choosing what to analyse**. The recommended practice is to look at the
+timeline plots for each k, then pick a cluster that is characterised by one
+treatment and the treatment to focus on, and not to pick a cluster from its
+survival result.
+
+```{r part4-timelines, eval=FALSE}
+segs <- prep_segs(timeline_long_intv)
+
+for (k in 3:20) {
+  p <- plot_timeline_for_k(
+    kc            = paste0("Cluster_k", k),
+    metadata      = Cluster_surv,
+    segs          = segs,
+    ncols         = 3,
+    horizon_years = 6,
+    order_by      = "first_start"
+  )
+  ggsave(file.path(out_dir, sprintf("timeline_k%d.pdf", k)), p,
+         width = 14, height = 10, dpi = 300)
+}
+```
+
+If you ran `select_optimal_clustering()` in Part 2, start with its selected k
+(`k_result$selected_k`) and its `winning_cluster_labels`.
+
+**How to read the timeline plots.** Each panel is one cluster. Each row is one
+patient, and the coloured bars show which treatment types were given and when,
+in time since the first treatment (here up to 6 years), with patients ordered
+by when treatment began. Look for:
+
+- **Clusters characterised by one treatment**, such as a panel dominated by one
+  colour, which is the kind of cluster to use for a treatment-specific
+  analysis;
+- **Clusters characterised by a sequence**, for example one type followed by
+  another, which are candidates for the sequencing questions in Step 4;
+- **Mixed or very small clusters**, which will not support a clear analysis.
+
+Read the plots first, then decide which cluster and which treatment to analyse.
+Choosing a cluster after seeing its survival result would bias the analysis.
+
+## Step 3: Focus on one treatment context
+
+`tx_focus_dt()` examines the group effect within the patients of a chosen
+cluster who received the focus treatment. Choose the cluster column (`kc`)
+from what you saw in Step 2. The covariates can be changed to suit the
+question.
+
+```{r part4-focus, eval=FALSE}
+cox_covars <- c("stage_cat", "CAlevel", "Primary_Met", "Age", "Radiation.trt")
+
+res_chemo <- tx_focus_dt(
+  Cluster_surv = Cluster_surv, segs = segs,
+  kc = "Cluster_k11",             # change to the k you selected
+  focus_types = c("Chemo"),
+  cox_covars = cox_covars,
+  widths = c(1.4, 0.5, 2.4)
+)
+
+res_radiation <- tx_focus_dt(
+  Cluster_surv = Cluster_surv, segs = segs, kc = "Cluster_k11",
+  focus_types = c("Radiation"), cox_covars = cox_covars,
+  widths = c(1.4, 0.5, 2.4)
+)
+
+res_combo <- tx_focus_dt(
+  Cluster_surv = Cluster_surv, segs = segs, kc = "Cluster_k11",
+  focus_types = c("Chemo", "Radiation"), cox_covars = cox_covars,
+  widths = c(1.4, 0.5, 2.4)
+)
+
+print(res_chemo)
+```
+
+**How to read it.** `tx_focus_dt()` returns a combined figure: the
+Kaplan-Meier curves and the forest plot for the group effect, restricted to the
+focus treatment(s) within the clustering in `kc`. The parts are also available
+as `res$km` and `res$forest`. Read it as in Step 1, with three extra checks:
+
+- **The cohort size.** The result describes only these patients, so a small
+  cohort gives a wide interval. Report the size next to the hazard ratio.
+- **The comparison with Step 1.** Is the group effect here stronger, weaker or
+  opposite to the overall effect? A difference between treatment contexts is
+  the finding the framework is designed to detect.
+- **Which cluster you chose.** Change `kc` to another k, or another cluster, and
+  see whether the picture holds. A result that appears at only one k is less
+  convincing than one that holds across neighbouring k.
+
+## Step 4: Test all treatment combinations and modes
+
+To avoid choosing a few contexts by eye, test the effect systematically across
+treatment combinations and **modes**:
+
+| Mode | Patients included |
+|---|---|
+| `only` | Patients who received only this treatment |
+| `concurrent` | Patients who received several treatments at the same time (multi-treatment combinations only) |
+| `dominant` | Patients for whom this treatment dominates (at least 20% of their treatment time) |
+
+The combinations tested are single treatments (Chemo, Radiation, IO), pairs
+(Chemo + Radiation, Chemo + IO, Chemo + Targeted), and all types together.
+`tx_pooled_analysis()` returns Kaplan-Meier curves, a forest plot, the cohort
+size and the mode for each combination. A combination that cannot be
+estimated returns an error, which the loop below catches and reports as a
+skip.
+
+```{r part4-grid, eval=FALSE}
+combos <- list(
+  chemo           = "Chemo",
+  radiation       = "Radiation",
+  io              = "IO",
+  chemo_radiation = c("Chemo", "Radiation"),
+  chemo_io        = c("Chemo", "IO"),
+  chemo_targeted  = c("Chemo", "Targeted"),
+  all_types       = c("Chemo", "IO", "Targeted", "Small_Molecule",
+                      "Hormone", "Radiation")
+)
+concurrent_combos <- combos[sapply(combos, length) >= 2]
+modes <- c("only", "concurrent", "dominant")
+gv    <- "CAlevel"
+
+all_results <- list()
+for (mode in modes) {
+  active <- if (mode == "concurrent") concurrent_combos else combos
+  for (combo_name in names(active)) {
+    res <- tryCatch(
+      tx_pooled_analysis(
+        Cluster_surv  = Cluster_surv,
+        timeline      = timeline_long_intv,
+        focus_types   = active[[combo_name]],
+        mode          = mode,
+        group_var     = gv,
+        horizon_years = 5,
+        cox_covars    = c(gv, "stage_cat", "Primary_Met", "Age", "Radiation.trt"),
+        ref_levels    = list(CAlevel = "Low"),
+        min_epv       = 3,          # a lenient floor; see Part 3
+        show_timeline = TRUE
+      ),
+      error = function(e) {
+        message(sprintf("SKIP %s (%s): %s", combo_name, mode, e$message))
+        NULL
+      }
+    )
+    all_results[[paste(combo_name, mode, gv, sep = "_")]] <- res
+  }
+}
+
+sum(!sapply(all_results, is.null))   # analyses that ran
+```
+
+**How to read it.** Summarise the grid before reading individual plots:
+
+```{r part4-grid-summary, eval=FALSE}
+# how many analyses produced a result, by mode
+results_by_mode <- sapply(all_results, function(x) if (is.null(x)) NA else x$mode)
+table(results_by_mode, useNA = "ifany")
+
+# how many ran, and how many were skipped
+sum(!sapply(all_results, is.null))
+sum(sapply(all_results, is.null))
+```
+
+For each analysis that ran, the result holds the cohort size (`n_cohort`), the
+mode, the Kaplan-Meier curves (`km`), the forest plot (`forest`) and, if
+requested, the timeline (`timeline`). Compare the hazard ratios across modes
+for the same combination:
+
+- A group effect in `only` but not in `concurrent` suggests that the **overlap**
+  of treatments matters.
+- A group effect in `dominant` but not in `only` suggests that it depends on
+  **how much** of a treatment was given and not only on whether it was given.
+- A skipped analysis is not a negative result. It means there were too few
+  patients, too few events or no variation in the group to estimate anything.
+
+## Step 5: Mutually exclusive dominant regimens
+
+Treatment combinations overlap: one patient can receive chemotherapy,
+radiation and immunotherapy in different sequences. `dominant_exclusive()`
+assigns each patient to **one** regimen, the one that took the most
+treatment time, which gives clean, non-overlapping groups for comparison. A
+treatment must account for at least `min_share` of a patient's total
+treatment time to count as dominant (0.20 in this example); patients with no
+clear dominant treatment are classed as "Other".
+
+```{r part4-dominant, eval=FALSE}
+dom <- dominant_exclusive(timeline_long_intv, min_share = 0.20)
+table(dom$regimen)
+
+# regimens with at least 5 patients (excluding "Other")
+regimens_to_test <- dom %>%
+  group_by(regimen) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  filter(regimen != "Other", n >= 5) %>%
+  pull(regimen)
+```
+
+For each regimen, fit a Cox model for the group effect. The loop applies the
+quality checks in this order:
+
+1. **Select** the patients assigned to the regimen, with the group, survival
+   time and status all available.
+2. **Check quality.** Skip the regimen unless each group has at least 2
+   patients and there are at least 3 events.
+3. **Build the covariate list** from the variables that vary within this
+   subset.
+4. **Check events per variable.** If it is below the floor, fall back to a
+   univariate model (see Part 3 for how to read the floor).
+5. **Fit the Cox model** and extract the hazard ratio for the group.
+
+```{r part4-cox, eval=FALSE}
+hr_dominant <- list()
+
+for (reg in regimens_to_test) {
+  ids <- dom$sample[dom$regimen == reg]
+
+  df_cox <- Cluster_surv %>%
+    filter(sample %in% ids,
+           !is.na(CAlevel), !is.na(diagsurvtime), !is.na(status),
+           diagsurvtime > 0) %>%
+    mutate(CAlevel    = factor(CAlevel, levels = c("Low", "High")),
+           status_num = as.integer(status == 1))
+
+  n_total <- nrow(df_cox)
+  n_high  <- sum(df_cox$CAlevel == "High")
+  n_low   <- sum(df_cox$CAlevel == "Low")
+  n_event <- sum(df_cox$status_num)
+
+  if (n_high < 2 || n_low < 2 || n_event < 3) {
+    message(sprintf("SKIP %s: n=%d, High=%d, Low=%d, events=%d",
+                    reg, n_total, n_high, n_low, n_event))
+    next
+  }
+
+  # keep only covariates that vary within this subset
+  possible_covars <- c("stage_cat", "CAlevel", "Primary_Met", "Age",
+                       "Radiation.trt")
+  valid_covars <- c()
+  for (cv in possible_covars) {
+    if (!cv %in% names(df_cox)) next
+    if (length(unique(na.omit(df_cox[[cv]]))) > 1)
+      valid_covars <- c(valid_covars, cv)
+  }
+  if (!"CAlevel" %in% valid_covars) next
+
+  # events per variable: fall back to a univariate model if too low
+  epv <- n_event / length(valid_covars)
+  if (epv < 3) valid_covars <- "CAlevel"
+
+  fml <- as.formula(paste("Surv(diagsurvtime, status_num) ~",
+                          paste(valid_covars, collapse = " + ")))
+  cx  <- tryCatch(coxph(fml, data = df_cox), error = function(e) NULL)
+  if (is.null(cx)) next
+
+  ca_row <- broom::tidy(cx, exponentiate = TRUE, conf.int = TRUE) %>%
+    filter(grepl("CAlevel", term, ignore.case = TRUE))
+  if (nrow(ca_row) == 0) next
+
+  hr_dominant[[length(hr_dominant) + 1]] <- data.frame(
+    label = sprintf("%s\n[DOMINANT]", reg), combo = reg, mode = "Dominant",
+    n_cohort = n_total, estimate = ca_row$estimate[1],
+    conf.low = ca_row$conf.low[1], conf.high = ca_row$conf.high[1],
+    p.value = ca_row$p.value[1], source = "dominant_exclusive",
+    stringsAsFactors = FALSE)
+}
+
+hr_dom_df <- bind_rows(hr_dominant)
+```
+
+**How to read it.** `table(dom$regimen)` shows how many patients fall in each
+regimen. Regimens with fewer than 5 patients, and "Other", are not tested. The
+messages from the Cox loop then say which regimens were skipped and why. Each
+fitted regimen contributes one row to `hr_dom_df`: the regimen, the cohort
+size, the hazard ratio with its interval, and the p-value.
+
+## Step 6: One forest plot across regimens
+
+```{r part4-forest, eval=FALSE}
+hr_all <- hr_dom_df %>%
+  filter(is.finite(conf.low), is.finite(conf.high), estimate < 1000) %>%
+  mutate(sig   = ifelse(p.value < 0.05, "p < 0.05", "p >= 0.05"),
+         label = forcats::fct_reorder(label, estimate))
+
+ggplot(hr_all, aes(x = estimate, y = label, colour = sig)) +
+  geom_vline(xintercept = 1, linetype = "dashed", colour = "grey50",
+             linewidth = 1) +
+  geom_errorbar(aes(xmin = conf.low, xmax = conf.high),
+                orientation = "y", width = 0.3, linewidth = 0.8) +
+  geom_point(aes(size = n_cohort), shape = 18, alpha = 0.8) +
+  geom_text(aes(label = sprintf("HR=%.2f, p=%.3f\n(n=%d)",
+                                estimate, p.value, n_cohort)),
+            hjust = -0.05, size = 2.8, colour = "grey30") +
+  scale_colour_manual(values = c("p < 0.05" = "#D6604D",
+                                 "p >= 0.05" = "#888888")) +
+  scale_size_continuous(range = c(3, 7), name = "n cohort") +
+  scale_x_log10(limits = c(0.1, 100),
+                breaks = c(0.1, 0.5, 1, 2, 5, 10, 50, 100)) +
+  labs(title = "Hazard ratio (High vs Low) across treatment regimens",
+       x = "Hazard ratio (log scale), High vs Low", y = NULL, colour = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "bottom")
+```
+
+**How to read the forest plot.**
+
+- **The dashed vertical line is HR = 1**, no difference. Points to the right
+  mean a higher hazard in the `High` group, points to the left a lower hazard.
+- **Each row is one regimen.** The label gives the hazard ratio, the p-value and
+  the cohort size. The size of the point also shows the cohort size.
+- **Colour** marks p below 0.05. Do not read colour as the whole story: with
+  many regimens, some will fall below 0.05 by chance.
+- **Intervals that are very wide** point to very few events. These rows say the
+  data cannot answer the question for that regimen, not that the effect is
+  strong.
+- **The axis is logarithmic.** Equal distances mean equal ratios, so a hazard
+  ratio of 2 and one of 0.5 are the same distance from the dashed line.
+
+## Why some covariates or regimens are missing
+
+Not every model has every covariate, and not every regimen appears. This is
+expected, and it is what the filtering is for.
+
+**Covariates dropped from a model**
+
+- **No variation.** If every patient in a regimen has the same value (for
+  example all stage II), the covariate is dropped.
+- **Missing data.** Patients with a missing value in any covariate are
+  excluded from that model.
+- **Events per variable below the floor.** The model falls back to the group
+  alone, to avoid overfitting.
+- **Convergence failure.** Some Cox models do not converge and are skipped.
+
+**Regimens that do not appear**
+
+- **Few patients** (fewer than 5). Estimates from so few patients are
+  unstable.
+- **No variation in the group.** If every patient is in one group, the effect
+  cannot be estimated.
+- **Too few events** (fewer than 3 deaths). Several covariates with so few
+  events give unreliable hazard ratios.
+- **Inappropriate timeline.** Patients whose treatment ended after specimen
+  collection are dropped during data cleaning.
+
+Excluding an underpowered analysis is better than reporting a spurious one.
+
+## Reading and reporting the results
+
+1. **Report the context with the number.** For each hazard ratio give the
+   regimen or combination, the mode, the cohort size, the number of events, and
+   the covariates in the model.
+2. **Compare with the baseline.** Is the effect in a treatment context
+   stronger, weaker or opposite to the overall effect from Step 1?
+3. **Mind the mode.** An effect that appears in `only` but not in
+   `concurrent` for the same combination suggests that sequence or overlap
+   matters, which is a more specific finding than "the combination matters".
+4. **Treat very large or very small ratios with care.** An estimate in the
+   tens, with a wide interval, usually reflects few events, not a very strong
+   effect. The forest plot above drops estimates above 1000 for that reason.
+5. **Count what you tested.** Step 4 runs many analyses. State how many were
+   run and how many gave results, and treat the pattern as hypothesis-
+   generating unless you correct for multiple testing.
+6. **Write the interpretation from the output.** Generate summary text from the
+   result objects, not from numbers typed by hand, so that the text cannot
+   drift from the analysis if anything upstream changes.
+
+# Part 5: Lines of therapy
+
+## The question this answers
+
+*In what order did this patient's treatments happen, and how many lines of
+therapy did they have?*
+
+Medication tables record drugs and dates. They rarely say where one line of
+therapy ends and the next begins, yet the number of lines, the first line, and
+the time spent on it are among the most common descriptions of a patient's
+treatment course. They are used to describe treatment intensity, to compare
+groups (for example by a biomarker), and to restrict an analysis to first-line
+patients.
+
+Because the data do not contain the answer directly, lines have to be
+*inferred*. `tx_lines()` makes that inference explicit and adjustable: each
+rule is named, applied in a fixed order, and reported back in the output, so
+you can see why every line was created and change a rule if your data or
+question calls for it.
+
+**Use it when** you need a per-patient count of lines or a first-line
+definition. **You do not need it** for the clustering steps in Parts 1 and 2, which
+use the whole treatment pattern and do not depend on line numbers.
+
+## The cohort
+
+The examples use the simulated cohort from Part 1: `meta`, and `intervals`, the
+output of `tx_intervals()`. `tx_lines()` takes the `tx_intervals()` output
+directly. It needs the columns `sample`, `start_year`, `end_year` and `type`.
+
+## What the default rules do
+
+`tx_lines()` merges overlapping or concurrent treatments into **blocks** and
+then walks each patient's blocks in time order, deciding for each block whether
+it starts a new line. The default rules (`line_rule = "hierarchy"`) follow the
+ESMO EnLiST framework (Saini et al., *Ann Oncol* 2026;37:608-623) and clinical
+line-of-therapy rules. They are applied in this order of precedence:
+
+| Order | Rule | Effect |
+|---|---|---|
+| 1 | Adjuvant, neoadjuvant and consolidation therapy | Stays in line 1 (held) |
+| 2 | A record flagged "due to progression" | The next drug block starts a new line |
+| 3 | Toxicity, clinical trial, radiation, completed treatment | Does not start a line; also blocks the drug-class fallback for the next block |
+| 4 | A clinician line number higher than the current line | Followed |
+| 5 | No flag and no label, and the drug class changes | Starts a new line (`fallback = "class"`); a same-class switch stays in the line |
+| 6 | Optional gap rule (`max_gap`) | A gap longer than `max_gap` between blocks of a shared class starts a new line |
+
+Drug classes used for the decision are Chemo, IO, Small_Molecule, Targeted and
+Hormone. Radiation, ancillary and other types carry no class: a radiation-only
+block never starts a line and never takes a clinician label.
+
+> **What this is and is not.** The rules are a rule-based approximation of how
+> clinicians define lines. They are not a validated ground truth. In
+> particular, rule 5 (drug-class change) is a stand-in for progression data
+> that are not recorded; it is not an EnLiST rule. Clinician labels are used
+> when present but are not treated as ground truth either.
+
+## A first run
+
+```{r lines-default}
+res <- tx_lines(timeline = intervals, meta = meta, group_var = "CAlevel")
+res$lines
+res$patient_summary
+```
+
+## Reading the output
+
+`tx_lines()` returns a list:
+
+| Element | Contents |
+|---|---|
+| `lines` | One row per patient and line: `sample`, `line_number`, `line_label`, `line_types`, `line_start`, `line_end`, `line_duration_months`, `line_source`, `line_reason`, `line_flag` |
+| `patient_summary` | One row per patient: `n_lines`, `max_line`, `n_lines_observed`, `first_line_label`, `first_line_types`, `first_line_duration_months`, `n_possible_consolidation` |
+| `group_comparison` | Tests of `n_lines` and first-line duration by `group_var`, or `NULL` |
+| `params` | Every setting used, for reproducibility |
+
+Two columns deserve a closer look:
+
+- **`line_reason`** says why a line began: `"first"`, `"progression"`,
+  `"label"`, `"class_change"` or `"gap"`. Use it to see which rule is
+  responsible for your line counts.
+- **`line_source`** is `"annotated"` when a clinician label moved the line
+  number and `"computed"` otherwise.
+- **`n_lines` and `n_lines_observed`** can differ. If a clinician labelled a
+  patient's first recorded treatment "Third line", the patient's lines are
+  numbered 3, 4, ... and `n_lines` is the highest number, while
+  `n_lines_observed` counts only the lines actually seen.
+
+## How each rule shows up: a hand-built timeline
+
+The next chunk builds three patients whose timelines isolate the rules.
+Patient P1 switches from Chemo to IO. P2 has a single IO block. P3 stays on
+Chemo throughout, with gaps of 0.1 and 0.2 years between blocks.
+
+```{r lines-toy-timeline}
+tl <- data.frame(
+  sample     = rep(c("P1", "P2", "P3"), c(3, 1, 3)),
+  start_year = c(0, 0.6, 1.2,   0,   0, 0.6, 1.2),
+  end_year   = c(0.5, 1.0, 1.5, 0.5, 0.5, 1.0, 1.5),
+  type       = c("Chemo", "Chemo", "IO", "IO", "Chemo", "Chemo", "Chemo"),
+  stringsAsFactors = FALSE
+)
+
+# Default: a change of drug class starts a new line
+res_default <- tx_lines(tl)
+res_default$lines[, c("sample", "line_number", "line_types", "line_reason")]
+```
+
+P1 starts line 2 at the IO block (`class_change`). P3 never changes class, so
+it stays in line 1.
+
+**Turning the class fallback off.** With `fallback = "none"`, only progression
+flags, clinician labels and `max_gap` can start a line.
+
+```{r lines-fallback-none}
+res_none <- tx_lines(tl, fallback = "none")
+res_none$patient_summary[, c("sample", "n_lines")]
+```
+
+**Adding a gap rule.** `max_gap` is in years and is off by default, following
+EnLiST, which sets no time threshold. Algorithms for data without progression
+records typically use 28 to 90 days (about 0.08 to 0.25 years). With
+`max_gap = 0.15`, the 0.2-year gap in P3 starts a new line.
+
+```{r lines-max-gap}
+res_gap <- tx_lines(tl, max_gap = 0.15)
+res_gap$lines[res_gap$lines$sample == "P3",
+              c("sample", "line_number", "line_reason")]
+```
+
+**The earlier algorithm.** `line_rule = "gap"` reproduces the gap-based
+algorithm used before version 1.2.0, with `gap_threshold` (years) as the
+cut-off. Use it to reproduce earlier results.
+
+```{r lines-gap-rule}
+res_old <- tx_lines(tl, line_rule = "gap", gap_threshold = 0.15)
+res_old$lines[, c("sample", "line_number", "line_reason")]
+```
+
+## Using clinician annotations
+
+If you have a medication table with a clinician's line label
+(`MedLineRegimen`), pass it as `annotations`. Three pieces must line up:
+
+1. **A crosswalk in `meta`.** `meta` must contain both `sample` and the
+   annotation ID column (`ann_id_col`, default `"AvatarKey"`). Without it,
+   `tx_lines()` warns and runs without annotations.
+2. **A shared clock.** Annotation start ages are on an absolute age scale.
+   A timeline from `tx_intervals()` is on a relative time scale. If your
+   timeline is relative (`filter_timeline = FALSE`), pass `time_zero`, a data
+   frame with `sample` and `start_age`; the `tx_normalize()` output has these
+   columns and can be passed directly. With absolute-age timelines
+   (`filter_timeline = TRUE`), no `time_zero` is needed.
+3. **Optional columns.** `ChangeOfTreatment` (reason for a change),
+   `SystemicSurgerySequence` (adjuvant or neoadjuvant) and `AgeAtMedStop` are
+   used when present and ignored when absent.
+
+```{r lines-annotations}
+meta1 <- data.frame(sample = "P1", AvatarKey = "A1", stringsAsFactors = FALSE)
+ann <- data.frame(
+  AvatarKey      = "A1",
+  MedLineRegimen = c("First Line/Regimen", "Second Line/Regimen"),
+  AgeAtMedStart  = c(0, 1.2),
+  stringsAsFactors = FALSE
+)
+tl1 <- tl[tl$sample == "P1", ]
+
+res_ann <- tx_lines(tl1, annotations = ann, meta = meta1)
+res_ann$lines[, c("line_number", "line_reason", "line_source")]
+```
+
+The second line now begins because of the clinician's label (`label`,
+`annotated`), not because of the class change. With `follow_label = FALSE`,
+labels are ignored and the class rule decides again.
+
+**Labels that skip lines.** A label higher than the current line is followed,
+so line numbers can skip. A first record labelled "Third Line/Regimen" gives
+lines 3 and 4:
+
+```{r lines-label-skip}
+ann3 <- data.frame(AvatarKey = "A1", MedLineRegimen = "Third Line/Regimen",
+                   AgeAtMedStart = 0, stringsAsFactors = FALSE)
+res3 <- tx_lines(tl1, annotations = ann3, meta = meta1)
+res3$lines[, c("line_number", "line_label")]
+res3$patient_summary[, c("n_lines", "n_lines_observed")]
+```
+
+**Aligning a relative timeline.** For a relative timeline, `time_zero` tells
+`tx_lines()` which age corresponds to time 0. Without it, time zero is taken
+as the patient's earliest annotated start age, which is exact only if no
+earlier records were clipped or filtered. The example below anchors one
+annotation at age 61.2 to a timeline that starts at age 60:
+
+```{r lines-time-zero}
+ann_abs <- data.frame(AvatarKey = "A1", MedLineRegimen = "Second Line/Regimen",
+                      AgeAtMedStart = 61.2, stringsAsFactors = FALSE)
+
+with_t0 <- tx_lines(tl1, annotations = ann_abs, meta = meta1,
+                    filter_timeline = FALSE,
+                    time_zero = data.frame(sample = "P1", start_age = 60))
+without <- tx_lines(tl1, annotations = ann_abs, meta = meta1,
+                    filter_timeline = FALSE)
+
+c(with_time_zero = with_t0$patient_summary$n_lines,
+  without_time_zero = without$patient_summary$n_lines)
+```
+
+With `time_zero` the label lands on the IO block, as intended. Without it,
+the label is attached to the first block and the patient gets an extra line.
+Always supply `time_zero` when you use annotations with a relative timeline.
+
+## Choosing settings
+
+| Question | Setting | Default |
+|---|---|---|
+| Should clinician labels move the line number? | `follow_label` | `TRUE` |
+| Should a label above 1 override the hold of adjuvant therapy in line 1? | `label_over_adjuvant` | `TRUE` |
+| Should a drug-class change start a line when there is no flag or label? | `fallback = "class"` or `"none"` | `"class"` |
+| Should toxicity, trial or completed-treatment flags block the class fallback? | `other_blocks` | `TRUE` |
+| Do you want a time threshold? | `max_gap` (years) | `Inf` (off) |
+| Do you need the pre-1.2.0 results? | `line_rule = "gap"`, `gap_threshold` | `"hierarchy"` |
+
+Report the settings you used. They are stored in `res$params`.
+
+## Specimen-anchored filtering
+
+Medication tables such as AVATAR record drugs over a patient's whole life,
+including treatments for earlier cancers. When `meta` contains the specimen age
+(`specimen_age_col`, default `"Age.At.Specimen.Collection"`), records starting
+earlier than the specimen age minus `specimen_buffer` (default 0.25 years) are
+dropped at the **record** level, not the patient level. Patients are never
+excluded by this filter. It applies to annotations always and to the timeline
+when `filter_timeline = TRUE`.
+
+## What is not implemented
+
+- Early-stage and advanced-stage lines are not numbered separately (EnLiST
+  eLoT and aLoT).
+- Modified lines (EnLiST "Modified LoT") are not recorded separately.
+- An adjuvant block without a clinician label stays in line 1, because planned
+  and reactive changes cannot be told apart from the data alone.
+
+## Checking the result
+
+Because the rules approximate clinical judgement, review a sample before
+relying on the line counts: plot or tabulate 15 to 20 patients' timelines next
+to their assigned lines and ask a clinician whether the lines make sense. The
+`line_reason` column shows which rule produced each line, which makes
+disagreements easy to trace.
+
+# Reproducibility checklist
+
+1. Record the `mectx` version (`packageVersion("mectx")`) and `sessionInfo()`.
+2. Set and report the seeds used in `tx_cluster_surv()` and any simulation.
+3. Report the `tx_lines()` settings (`res$params`), in particular
+   `line_rule`, `fallback` and `max_gap`.
+4. Report `min_cluster_size` and how it was chosen, and `k_range`.
+5. Save the DTW and TWED matrices so that they are built once.
+6. Run separate analyses in separate R sessions, or clear the workspace
+   between them, so that objects such as `share_df` and `segs_prep` from one
+   analysis cannot be silently reused in another.
+
+# References
+
+- Saini et al. The ESMO EnLiST framework. *Ann Oncol* 2026;37:608-623.
+  doi:10.1016/j.annonc.2026.02.008
+- Marteau P-F. Time warp edit distance with stiffness adjustment for time
+  series matching. *IEEE Trans Pattern Anal Mach Intell* 2009;31:306-318.
+- Peduzzi P, et al. A simulation study of the number of events per variable in
+  logistic regression analysis. *J Clin Epidemiol* 1996;49:1373-1379.
+- Vittinghoff E, McCulloch CE. Relaxing the rule of ten events per variable in
+  logistic and Cox regression. *Am J Epidemiol* 2007;165:710-718.
+- Riley RD, et al. Minimum sample size for developing a multivariable
+  prediction model: Part II, binary and time-to-event outcomes. *Stat Med*
+  2019;38:1276-1296.
+
+```{r session-info}
+sessionInfo()
+```

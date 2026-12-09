@@ -1282,7 +1282,7 @@ test_that("lines data.frame has required columns", {
   res <- tx_lines(.tl_base, meta = .meta_base)
   expected_cols <- c("sample","line_number","line_label","line_types",
                      "line_start","line_end","line_duration_months",
-                     "line_source","line_flag")
+                     "line_source","line_reason","line_flag")
   expect_true(all(expected_cols %in% names(res$lines)))
 })
 
@@ -1329,8 +1329,10 @@ test_that("specimen_buffer = 1.0 retains records within 1yr of specimen", {
                type="Chemo", stringsAsFactors=FALSE),  # 0.5yr before specimen
     .tl_base[.tl_base$sample == "P1", ]
   )
-  res_loose <- tx_lines(tl_edge, meta = .meta_base, specimen_buffer = 1.0)
-  res_tight <- tx_lines(tl_edge, meta = .meta_base, specimen_buffer = 0)
+  res_loose <- tx_lines(tl_edge, meta = .meta_base, specimen_buffer = 1.0,
+                        line_rule = "gap")
+  res_tight <- tx_lines(tl_edge, meta = .meta_base, specimen_buffer = 0,
+                        line_rule = "gap")
   expect_gt(nrow(res_loose$lines), nrow(res_tight$lines))
 })
 
@@ -1365,7 +1367,8 @@ test_that("prior-cancer annotation is filtered before coalesce", {
 
 test_that("clean annotation record is kept after specimen filter", {
   res <- tx_lines(.tl_base, annotations = .ann_base,
-                  meta = .meta_base, specimen_buffer = 0.25)
+                  meta = .meta_base, specimen_buffer = 0.25,
+                  line_rule = "gap")
   p1_l1 <- res$lines[res$lines$sample == "P1" & res$lines$line_number == 1L, ]
   expect_equal(p1_l1$line_source, "annotated")
 })
@@ -1510,7 +1513,8 @@ context("tx_lines — annotation coalesce")
 
 test_that("annotated patient has line_source = 'annotated' for line 1", {
   res <- tx_lines(.tl_base, annotations = .ann_base,
-                  meta = .meta_base, specimen_buffer = 0.25)
+                  meta = .meta_base, specimen_buffer = 0.25,
+                  line_rule = "gap")
   p1_l1 <- res$lines[res$lines$sample == "P1" & res$lines$line_number == 1L, ]
   expect_equal(p1_l1$line_source, "annotated")
 })
@@ -1624,5 +1628,540 @@ test_that("all Unknown annotations fall back to algorithm gracefully", {
   res <- tx_lines(.tl_base, annotations = ann_all_unknown,
                   meta = .meta_base, specimen_buffer = 0.25)
   expect_true(all(res$lines$line_source == "computed"))
+})
+
+# ============================================================================
+# Section 12: tx_lines hierarchy rules (internal walk)
+# ============================================================================
+context("tx_lines: hierarchy rules")
+
+.mk_blocks <- function(types, start = NULL, end = NULL,
+                       flag = NULL, label = NULL, stay1 = NULL) {
+  n <- length(types)
+  data.frame(
+    block_start = if (is.null(start)) seq_len(n) - 1 else start,
+    block_end   = if (is.null(end)) seq_len(n) - 1 + 0.5 else end,
+    block_types = types,
+    flag        = if (is.null(flag)) rep(NA_character_, n) else flag,
+    label_rank  = if (is.null(label)) rep(NA_integer_, n) else as.integer(label),
+    stay1       = if (is.null(stay1)) rep(FALSE, n) else stay1,
+    stringsAsFactors = FALSE
+  )
+}
+.rules <- function(...) mectx:::.assign_lines_rules(...)
+
+test_that("class change starts a new line; same class stays; radiation is neutral", {
+  b <- .mk_blocks(c("Chemo", "Chemo", "IO", "Radiation", "Hormone"))
+  r <- .rules(b)
+  expect_equal(r$line,   c(1, 1, 2, 2, 3))
+  expect_equal(r$reason, c("first", "same_line", "class_change",
+                           "same_line", "class_change"))
+})
+
+test_that("fallback_class = FALSE keeps everything in one line", {
+  b <- .mk_blocks(c("Chemo", "Chemo", "IO", "Radiation", "Hormone"))
+  expect_equal(.rules(b, fallback_class = FALSE)$line, rep(1, 5))
+})
+
+test_that("a progression flag makes the next drug block a new line", {
+  b <- .mk_blocks(c("Chemo", "Chemo", "Chemo"),
+                  flag = c("progression", NA, NA))
+  r <- .rules(b)
+  expect_equal(r$line,   c(1, 2, 2))
+  expect_equal(r$reason, c("first", "progression", "same_line"))
+})
+
+test_that("a progression flag on a radiation-only block carries to the next drug", {
+  b <- .mk_blocks(c("Chemo", "Radiation", "Chemo"),
+                  flag = c(NA, "progression", NA))
+  expect_equal(.rules(b)$line, c(1, 1, 2))
+})
+
+test_that("other_blocks controls whether a toxicity/trial flag blocks class change", {
+  b <- .mk_blocks(c("Chemo", "IO"), flag = c("other", NA))
+  expect_equal(.rules(b)$line, c(1, 1))
+  expect_equal(.rules(b, other_blocks = FALSE)$line, c(1, 2))
+})
+
+test_that("clinician labels are followed, skipped numbers are kept", {
+  b <- .mk_blocks(c("Chemo", "Chemo"), label = c(NA, 2))
+  expect_equal(.rules(b)$line, c(1, 2))
+  expect_equal(.rules(b)$reason[2], "label")
+  expect_equal(.rules(b, follow_label = FALSE)$line, c(1, 1))
+  
+  b2 <- .mk_blocks(c("Chemo", "Chemo", "Chemo"), label = c(NA, NA, 4))
+  expect_equal(.rules(b2)$line, c(1, 1, 4))
+  
+  b3 <- .mk_blocks(c("Chemo", "Chemo"), label = c(3, NA))
+  expect_equal(.rules(b3)$line, c(3, 3))
+})
+
+test_that("adjuvant / consolidation blocks are held in line 1", {
+  b <- .mk_blocks(c("Chemo", "IO", "Chemo"), stay1 = c(FALSE, TRUE, FALSE))
+  r <- .rules(b)
+  expect_equal(r$line,   c(1, 1, 2))
+  expect_equal(r$reason, c("first", "held", "class_change"))
+})
+
+test_that("label_over_adjuvant decides whether a label beats the hold", {
+  b <- .mk_blocks(c("Chemo", "IO"), stay1 = c(FALSE, TRUE), label = c(NA, 2))
+  expect_equal(.rules(b)$line, c(1, 2))
+  expect_equal(.rules(b, label_over_adjuvant = FALSE)$line, c(1, 1))
+})
+
+test_that("max_gap starts a new line only past the threshold", {
+  b <- .mk_blocks(c("Chemo", "Chemo"), start = c(0, 1), end = c(0.5, 1.5))
+  expect_equal(.rules(b)$line, c(1, 1))
+  expect_equal(.rules(b, max_gap = 1)$line, c(1, 1))
+  r <- .rules(b, max_gap = 0.25)
+  expect_equal(r$line, c(1, 2))
+  expect_equal(r$reason[2], "gap")
+})
+
+test_that("a radiation-only first block does not break the next drug block", {
+  expect_equal(.rules(.mk_blocks(c("Radiation", "Chemo")))$line, c(1, 1))
+})
+
+# ============================================================================
+# Section 13: tx_lines helpers
+# ============================================================================
+context("tx_lines: helpers")
+
+test_that(".tx_class keeps only drug classes", {
+  expect_equal(mectx:::.tx_class(c("Chemo", "Radiation", "IO", "Ancillary", "Others")),
+               c("Chemo", "IO"))
+  expect_length(mectx:::.tx_class("Radiation"), 0)
+})
+
+test_that(".flag_class sorts change-of-treatment reasons", {
+  x <- c("Yes, due to progression", "YES, DUE TO TOXICITY", " completed treatment ",
+         "No", NA)
+  expect_equal(mectx:::.flag_class(x),
+               c("progression", "other", "other", NA, NA))
+})
+
+test_that(".is_adjuvant recognises adjuvant/neoadjuvant sequences", {
+  x <- c("Systemic therapy after surgery", "Systemic therapy before surgery",
+         "Systemic therapy both before and after surgery", "Surgery only", NA)
+  expect_equal(mectx:::.is_adjuvant(x), c(TRUE, TRUE, TRUE, FALSE, FALSE))
+})
+
+test_that(".prep_records converts to relative time and flags", {
+  a <- data.frame(
+    AgeAtMedStart = c(60, 61, NA), AgeAtMedStop = c(60.5, NA, NA),
+    ChangeOfTreatment = c("Yes, due to progression", NA, NA),
+    SystemicSurgerySequence = c("Systemic therapy after surgery", NA, NA),
+    line_rank_ann = c(1L, 2L, NA), stringsAsFactors = FALSE)
+  rec <- mectx:::.prep_records(a, "AgeAtMedStart", "AgeAtMedStop",
+                               "ChangeOfTreatment", "SystemicSurgerySequence",
+                               t0 = 60)
+  expect_equal(nrow(rec), 2)
+  expect_equal(rec$rs, c(0, 1))
+  expect_equal(rec$re, c(0.5, 1))
+  expect_equal(rec$flag, c("progression", NA))
+  expect_equal(rec$adj, c(TRUE, FALSE))
+  rec59 <- mectx:::.prep_records(a, "AgeAtMedStart", "AgeAtMedStop",
+                                 "ChangeOfTreatment", "SystemicSurgerySequence",
+                                 t0 = 59)
+  expect_equal(rec59$rs, c(1, 2))
+  a$AgeAtMedStart <- NA_real_
+  expect_null(mectx:::.prep_records(a, "AgeAtMedStart", "AgeAtMedStop",
+                                    "ChangeOfTreatment",
+                                    "SystemicSurgerySequence"))
+})
+
+test_that(".annotate_blocks attaches flag, label and holds", {
+  b <- data.frame(block_start = c(0, 1), block_end = c(0.5, 1.5),
+                  block_types = c("Chemo", "IO"), stringsAsFactors = FALSE)
+  rec <- data.frame(rs = c(0, 1), re = c(0.5, 1.5),
+                    flag = c("progression", NA), line_rank = c(1L, 2L),
+                    adj = c(FALSE, FALSE), stringsAsFactors = FALSE)
+  out <- mectx:::.annotate_blocks(b, rec, 4 / 52)
+  expect_equal(out$flag, c("progression", NA))
+  expect_equal(out$label_rank, c(1L, 2L))
+  expect_equal(out$stay1, c(FALSE, FALSE))
+  
+  null_out <- mectx:::.annotate_blocks(b, NULL, 4 / 52)
+  expect_true(all(is.na(null_out$flag)))
+  expect_false(any(null_out$stay1))
+})
+
+test_that(".annotate_blocks: radiation-only blocks take no label", {
+  b <- data.frame(block_start = c(0, 1), block_end = c(0.5, 1.5),
+                  block_types = c("Radiation", "Chemo"), stringsAsFactors = FALSE)
+  rec <- data.frame(rs = c(0, 1), re = c(0, 1), flag = NA_character_,
+                    line_rank = c(2L, 2L), adj = FALSE, stringsAsFactors = FALSE)
+  out <- mectx:::.annotate_blocks(b, rec, 4 / 52)
+  expect_equal(out$label_rank, c(NA, 2L))
+})
+
+test_that(".annotate_blocks marks adjuvant and consolidation holds", {
+  b <- data.frame(block_start = c(0, 0.6), block_end = c(0.5, 1),
+                  block_types = c("Chemo+Radiation", "IO"),
+                  stringsAsFactors = FALSE)
+  far <- data.frame(rs = 10, re = 10, flag = NA_character_,
+                    line_rank = NA_integer_, adj = FALSE, stringsAsFactors = FALSE)
+  out <- mectx:::.annotate_blocks(b, far, 4 / 52)
+  expect_equal(out$stay1, c(FALSE, TRUE))
+  expect_equal(out$stay_reason[2], "consolidation")
+  
+  adj <- data.frame(rs = 0, re = 0.5, flag = NA_character_,
+                    line_rank = NA_integer_, adj = TRUE, stringsAsFactors = FALSE)
+  out2 <- mectx:::.annotate_blocks(b, adj, 4 / 52)
+  expect_equal(out2$stay_reason[1], "adjuvant")
+})
+
+test_that(".collapse_lines builds one row per line with reasons", {
+  b <- data.frame(block_start = c(0, 1, 2), block_end = c(0.5, 1.5, 2.5),
+                  block_types = c("Chemo", "Chemo", "IO"),
+                  stringsAsFactors = FALSE)
+  res <- data.frame(line = c(1, 1, 2),
+                    reason = c("first", "same_line", "label"),
+                    stringsAsFactors = FALSE)
+  out <- mectx:::.collapse_lines(b, res)
+  expect_equal(nrow(out), 2)
+  expect_equal(out$line_types, c("Chemo", "IO"))
+  expect_equal(out$line_start, c(0, 2))
+  expect_equal(out$line_end, c(1.5, 2.5))
+  expect_equal(out$line_duration_months, c(18, 6))
+  expect_equal(out$line_label, c("First", "Second"))
+  expect_equal(out$line_source, c("computed", "annotated"))
+  expect_equal(out$line_reason, c("first", "label"))
+})
+
+# ============================================================================
+# Section 14: tx_lines end to end
+# ============================================================================
+context("tx_lines: end to end")
+
+.tl <- data.frame(
+  sample     = rep(c("P1", "P2", "P3"), c(3, 1, 3)),
+  start_year = c(0, 0.6, 1.2,  0,   0, 0.6, 1.2),
+  end_year   = c(0.5, 1.0, 1.5, 0.5, 0.5, 1.0, 1.5),
+  type       = c("Chemo", "Chemo", "IO", "IO", "Chemo", "Chemo", "Chemo"),
+  stringsAsFactors = FALSE)
+.nl <- function(res) setNames(res$patient_summary$n_lines,
+                              res$patient_summary$sample)
+.run <- function(...) suppressMessages(tx_lines(...))
+
+test_that("algorithm-only mode: class change starts a line", {
+  res <- .run(.tl)
+  expect_equal(unname(.nl(res)[c("P1", "P2", "P3")]), c(2, 1, 1))
+  p1 <- res$lines[res$lines$sample == "P1", ]
+  expect_equal(p1$line_reason, c("first", "class_change"))
+  expect_true("n_lines_observed" %in% names(res$patient_summary))
+})
+
+test_that("fallback = 'none' removes the class-change rule", {
+  res <- .run(.tl, fallback = "none")
+  expect_equal(unname(.nl(res)[c("P1", "P2", "P3")]), c(1, 1, 1))
+})
+
+test_that("max_gap adds a gap rule on top", {
+  res <- .run(.tl, max_gap = 0.15)
+  expect_equal(unname(.nl(res)[c("P1", "P2", "P3")]), c(2, 1, 2))
+  p3 <- res$lines[res$lines$sample == "P3", ]
+  expect_equal(p3$line_reason, c("first", "gap"))
+})
+
+test_that("line_rule = 'gap' reproduces the earlier algorithm", {
+  res <- .run(.tl, line_rule = "gap", gap_threshold = 0.15)
+  expect_equal(unname(.nl(res)[c("P1", "P2", "P3")]), c(2, 1, 2))
+  p1 <- res$lines[res$lines$sample == "P1", ]
+  expect_equal(p1$line_reason, c("first", "gap"))
+})
+
+test_that("clinician labels are followed and recorded as annotated", {
+  meta <- data.frame(sample = "P1", AvatarKey = "A1", stringsAsFactors = FALSE)
+  ann <- data.frame(AvatarKey = "A1",
+                    MedLineRegimen = c("First Line/Regimen", "Second Line/Regimen"),
+                    AgeAtMedStart = c(0, 1.2), stringsAsFactors = FALSE)
+  tl1 <- .tl[.tl$sample == "P1", ]
+  res <- .run(tl1, annotations = ann, meta = meta)
+  l <- res$lines
+  expect_equal(l$line_reason, c("first", "label"))
+  expect_equal(l$line_source, c("computed", "annotated"))
+  res2 <- .run(tl1, annotations = ann, meta = meta, follow_label = FALSE)
+  expect_equal(res2$lines$line_reason, c("first", "class_change"))
+})
+
+test_that("a first-block label of Third gives n_lines 4 but 2 observed", {
+  meta <- data.frame(sample = "P1", AvatarKey = "A1", stringsAsFactors = FALSE)
+  ann <- data.frame(AvatarKey = "A1", MedLineRegimen = "Third Line/Regimen",
+                    AgeAtMedStart = 0, stringsAsFactors = FALSE)
+  res <- .run(.tl[.tl$sample == "P1", ], annotations = ann, meta = meta)
+  expect_equal(res$lines$line_number, c(3, 4))
+  expect_equal(res$lines$line_label, c("Third", "Fourth"))
+  expect_equal(res$patient_summary$n_lines, 4)
+  expect_equal(res$patient_summary$n_lines_observed, 2)
+})
+
+test_that("time_zero aligns annotations to a relative timeline", {
+  meta <- data.frame(sample = "P1", AvatarKey = "A1", stringsAsFactors = FALSE)
+  ann <- data.frame(AvatarKey = "A1", MedLineRegimen = "Second Line/Regimen",
+                    AgeAtMedStart = 61.2, stringsAsFactors = FALSE)
+  tl1 <- .tl[.tl$sample == "P1", ]
+  with_t0 <- .run(tl1, annotations = ann, meta = meta, filter_timeline = FALSE,
+                  time_zero = data.frame(sample = "P1", start_age = 60))
+  expect_equal(with_t0$patient_summary$n_lines, 2)
+  without <- .run(tl1, annotations = ann, meta = meta, filter_timeline = FALSE)
+  expect_equal(without$patient_summary$n_lines, 3)
+})
+
+test_that("annotations without a crosswalk warn", {
+  ann <- data.frame(AvatarKey = "A1", MedLineRegimen = "First Line/Regimen",
+                    AgeAtMedStart = 0, stringsAsFactors = FALSE)
+  expect_warning(suppressMessages(tx_lines(.tl, annotations = ann)),
+                 "running without annotations")
+})
+
+test_that("tx_lines validates its arguments", {
+  expect_error(tx_lines("a"), "data.frame")
+  expect_error(tx_lines(.tl[, c("sample", "start_year")]), "missing columns")
+  expect_error(suppressMessages(tx_lines(.tl, max_gap = -1)), "max_gap")
+  expect_error(suppressMessages(tx_lines(.tl, match_tolerance = -1)),
+               "match_tolerance")
+  expect_error(suppressMessages(tx_lines(.tl, time_zero = data.frame(x = 1))),
+               "time_zero")
+  ann_bad <- data.frame(AvatarKey = "A1", AgeAtMedStart = 0)
+  expect_error(suppressMessages(tx_lines(.tl, annotations = ann_bad)),
+               "missing column")
+})
+
+# ============================================================================
+# Section 15: sequence distances (DTW / TWED)
+# ============================================================================
+context("build_sequences_from_encoded / build_distance_matrix")
+
+.enc <- data.frame(
+  sample          = c("A", "B", "C"),
+  Week4_000_Chemo = c(1, 1, 0), Week4_000_IO = c(0, 0, 0),
+  Week4_001_Chemo = c(1, 0, 0), Week4_001_IO = c(0, 0, 1),
+  Week4_002_Chemo = c(0, 0, 0), Week4_002_IO = c(0, 1, 1)
+)
+
+test_that("sequences have one token per window, in sample_ids order", {
+  s <- build_sequences_from_encoded(.enc, c("A", "B", "C"))
+  expect_named(s, c("A", "B", "C"))
+  expect_equal(s$A$tokens, c("Chemo", "Chemo", "None"))
+  expect_equal(s$B$tokens, c("Chemo", "None", "IO"))
+  expect_equal(s$C$tokens, c("None", "IO", "IO"))
+  expect_equal(s$A$times, 0:2)
+  expect_named(build_sequences_from_encoded(.enc, c("C", "A")), c("C", "A"))
+})
+
+test_that("two active types in one window take the first column", {
+  e <- data.frame(sample = "X", Week4_000_Chemo = 1, Week4_000_IO = 1)
+  expect_equal(build_sequences_from_encoded(e, "X")$X$tokens, "Chemo")
+})
+
+test_that("DTW and TWED give the known toy distances", {
+  s <- build_sequences_from_encoded(.enc, c("A", "B", "C"))
+  d <- build_distance_matrix(s, method = "dtw")
+  expect_equal(dim(d), c(3L, 3L))
+  expect_equal(dimnames(d), list(c("A", "B", "C"), c("A", "B", "C")))
+  expect_true(isSymmetric(d))
+  expect_equal(unname(diag(d)), c(0, 0, 0))
+  expect_equal(d["A", "B"], 1)
+  expect_equal(d["A", "C"], 3)
+  expect_equal(d["B", "C"], 1)
+  
+  t <- build_distance_matrix(s, method = "twed")
+  expect_equal(t["A", "B"], 3)
+  expect_equal(t["A", "C"], 6)
+  expect_equal(t["B", "C"], 3.004, tolerance = 1e-8)
+})
+
+test_that("identical sequences are at distance zero", {
+  e <- rbind(.enc, transform(.enc[1, ], sample = "D"))
+  s <- build_sequences_from_encoded(e, c("A", "B", "C", "D"))
+  expect_equal(build_distance_matrix(s, "dtw")["A", "D"], 0)
+  expect_equal(build_distance_matrix(s, "twed")["A", "D"], 0)
+})
+
+test_that("build_distance_matrix validates input", {
+  s <- build_sequences_from_encoded(.enc, c("A", "B", "C"))
+  expect_error(build_distance_matrix(s, method = "euclid"))
+  expect_error(build_distance_matrix(s["A"]), "at least two")
+})
+
+# ============================================================================
+# Section 16: select_optimal_clustering
+# ============================================================================
+context("select_optimal_clustering")
+
+.toy <- local({
+  set.seed(1)
+  grp <- rep(c("Chemo", "Radiation", "IO"), each = 20)
+  idx <- rep(1:3, each = 20)
+  centers <- rbind(c(0, 0), c(10, 0), c(0, 10))
+  ids <- sprintf("S%03d", seq_along(idx))
+  X <- centers[idx, ] + matrix(rnorm(length(idx) * 2, sd = 0.5), ncol = 2)
+  rownames(X) <- ids
+  list(
+    X = X, ids = ids, grp = grp, idx = idx,
+    share_df  = data.frame(sample = ids, dom_type_tx = grp,
+                           stringsAsFactors = FALSE),
+    segs_prep = data.frame(sample = ids, type = grp, t0 = 0,
+                           t1 = runif(length(ids), 0.5, 2),
+                           stringsAsFactors = FALSE)
+  )
+})
+.toy_methods <- list(
+  kmeans = function(X, k) stats::kmeans(X, centers = k, nstart = 5)$cluster,
+  pam    = function(X, k) cluster::pam(X, k = k)$clustering
+)
+.sel <- function(...) {
+  select_optimal_clustering(
+    .toy$X, .toy$ids, .toy$share_df, .toy$segs_prep,
+    methods = .toy_methods, min_cluster_size = 5, min_n = 5,
+    n_perm_homog = 20, ari_boot = 5, verbose = FALSE, ...)
+}
+
+test_that("finds the three planted clusters and returns the documented list", {
+  res <- .sel(k_range = 3)
+  expect_true(all(c("selected_method", "selected_k", "winning_cluster_labels",
+                    "summary_statement", "usage_note", "all_results", "eligible",
+                    "method_summary", "sensitivity_table", "win_summary",
+                    "Cluster_surv_all_methods", "similarity_scores") %in% names(res)))
+  expect_equal(res$selected_k, 3)
+  expect_equal(names(res$winning_cluster_labels), .toy$ids)
+  tab <- table(res$winning_cluster_labels, .toy$grp)
+  expect_equal(nrow(tab), 3)
+  expect_true(all(rowSums(tab > 0) == 1))
+  expect_null(res$Cluster_surv_all_methods)
+  expect_null(res$similarity_scores)
+})
+
+test_that("k = 3 covers all planted types and k_range 3:4 selects a valid k", {
+  res <- .sel(k_range = 3:4)
+  ar <- res$all_results
+  expect_true(all(ar$coverage_ok[ar$k == 3]))
+  expect_true(res$selected_k %in% 3:4)
+})
+
+test_that("a required type that dominates no cluster rules everything out", {
+  expect_error(.sel(k_range = 3,
+                    required_types = c("Chemo", "Radiation", "IO", "Hormone")),
+               "no method/k combination")
+})
+
+test_that(".check_coverage: a type must be the top type of some cluster (ties count)", {
+  ids <- paste0("s", 1:4)
+  tied <- data.frame(sample = ids, dom_type_tx = c("IO", "IO", "Radiation", "Radiation"),
+                     stringsAsFactors = FALSE)
+  expect_true(mectx:::.check_coverage(rep(1, 4), tied, ids, c("IO", "Radiation")))
+  clear <- data.frame(sample = ids[1:3], dom_type_tx = c("IO", "IO", "Radiation"),
+                      stringsAsFactors = FALSE)
+  expect_false(mectx:::.check_coverage(rep(1, 3), clear, ids[1:3], c("IO", "Radiation")))
+})
+
+test_that("verbose = FALSE is silent and verbose = TRUE reports", {
+  expect_silent(.sel(k_range = 3))
+  msgs <- NULL
+  utils::capture.output(
+    msgs <- testthat::capture_messages(
+      select_optimal_clustering(
+        .toy$X, .toy$ids, .toy$share_df, .toy$segs_prep, k_range = 3,
+        methods = .toy_methods, min_cluster_size = 5, min_n = 5,
+        n_perm_homog = 20, ari_boot = 5, verbose = TRUE)))
+  expect_true(any(grepl("SELECTED METHOD", msgs)))
+})
+
+test_that("distance-based candidates are tested with their own algorithm", {
+  D <- as.matrix(stats::dist(.toy$X))
+  res <- .sel(k_range = 3,
+              distance_based_candidates = list(
+                euc_pam    = list(dist_matrix = D, algorithm = "pam"),
+                euc_hclust = list(dist_matrix = D, algorithm = "hclust")),
+              compute_similarity_scores = TRUE)
+  expect_true(all(c("euc_pam", "euc_hclust") %in% res$all_results$method))
+  expect_true(all(c("method", "similarity_score") %in% names(res$similarity_scores)))
+  expect_error(.sel(k_range = 3, distance_based_candidates = list(
+    bad = list(dist_matrix = D, algorithm = "kmeans"))), "unrecognised algorithm")
+})
+
+test_that("errors and warnings are informative", {
+  expect_error(select_optimal_clustering(
+    .toy$X, .toy$ids, .toy$share_df, .toy$segs_prep, k_range = 3,
+    methods = .toy_methods, min_cluster_size = 1000, n_perm_homog = 20,
+    ari_boot = 5, verbose = FALSE), "no method/k combination")
+  expect_error(select_optimal_clustering(
+    .toy$X[1:10, ], .toy$ids, .toy$share_df, .toy$segs_prep, k_range = 3,
+    methods = .toy_methods, verbose = FALSE))
+  expect_warning(.sel(k_range = 3, attach_all_method_columns = TRUE),
+                 "requires Cluster_surv")
+})
+
+test_that("default methods use Cluster_surv for k-means and attach columns", {
+  skip_if_not_installed("mclust")
+  skip_if_not_installed("kernlab")
+  cs <- data.frame(sample = .toy$ids, Cluster_k3 = .toy$idx,
+                   stringsAsFactors = FALSE)
+  cs_before <- cs
+  res <- select_optimal_clustering(
+    .toy$X, .toy$ids, .toy$share_df, .toy$segs_prep, k_range = 3,
+    Cluster_surv = cs, attach_all_method_columns = TRUE,
+    min_cluster_size = 5, min_n = 5, n_perm_homog = 20, ari_boot = 3,
+    verbose = FALSE)
+  expect_true("kmeans" %in% res$all_results$method)
+  expect_true("Cluster_kmeans_3" %in% names(res$Cluster_surv_all_methods))
+  expect_equal(unname(res$Cluster_surv_all_methods$Cluster_kmeans_3), cs$Cluster_k3)
+  expect_identical(cs, cs_before)
+})
+
+# ---- internal pieces ----
+
+test_that("cluster_gmm works (regression: mclustBIC must be imported)", {
+  skip_if_not_installed("mclust")
+  lab <- mectx:::cluster_gmm(.toy$X, 3)
+  expect_length(lab, 60)
+  expect_false(anyNA(lab))
+})
+
+test_that("cluster_from_existing matches by sample, not position", {
+  cs <- data.frame(sample = c("a", "b"), Cluster_k2 = c(1L, 2L))
+  f <- mectx:::cluster_from_existing(cs)
+  X <- matrix(0, 2, 1, dimnames = list(c("b", "a"), NULL))
+  expect_equal(f(X, 2), c(2L, 1L))
+  expect_warning(r <- f(X, 3), "not found")
+  expect_true(all(is.na(r)))
+})
+
+test_that("hard-constraint checks behave", {
+  expect_true(mectx:::.check_min_cluster_size(c(1, 1, 2, 2, 2), 2))
+  expect_false(mectx:::.check_min_cluster_size(c(1, 1, 2, 2, 2), 3))
+  sh <- data.frame(sample = paste0("s", 1:6),
+                   dom_type_tx = c("Chemo", "Chemo", "IO", "IO", "IO", "Radiation"),
+                   stringsAsFactors = FALSE)
+  lab <- c(1, 1, 1, 2, 2, 2)
+  expect_true(mectx:::.check_coverage(lab, sh, paste0("s", 1:6), c("Chemo", "IO")))
+  expect_false(mectx:::.check_coverage(lab, sh, paste0("s", 1:6),
+                                       c("Chemo", "Radiation")))
+})
+
+test_that("stability is high for well-separated clusters", {
+  st <- mectx:::.compute_stability(.toy$X, 3, .toy_methods$kmeans, n_boot = 5)
+  expect_gt(st$mean_ari, 0.9)
+  D <- as.matrix(stats::dist(.toy$X))
+  sd <- mectx:::compute_stability_distmat(D, 3, n_boot = 5)
+  expect_gt(sd$mean_ari, 0.9)
+})
+
+test_that("pathway homogeneity credits tight clusters", {
+  D <- as.matrix(stats::dist(.toy$X))
+  r <- mectx:::pathway_homogeneity_score(.toy$idx, .toy$ids, D,
+                                         min_n = 5, n_perm = 50)
+  expect_equal(r$n_tested, 3)
+  expect_equal(r$rate, 1)
+  e <- mectx:::pathway_effect_size_score(.toy$idx, .toy$ids, D,
+                                         min_n = 3, n_perm = 20)
+  expect_gt(e$weighted_mean_effect_size, 1)
+})
+
+test_that("dtw_distance and twed_distance are zero for identical sequences", {
+  s <- c("Chemo", "None", "IO")
+  expect_equal(mectx:::dtw_distance(s, s), 0)
+  expect_equal(mectx:::twed_distance(s, 0:2, s, 0:2), 0)
 })
 
