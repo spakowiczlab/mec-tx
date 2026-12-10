@@ -1,7 +1,7 @@
 Package: mectx
 Type: Package
 Title: MEchanistic Clustering - Treatment eXposure Framework
-Version: 1.1.1
+Version: 1.2.0
 Authors@R:
     c(person(given = "Dipankor",
              family = "Dhrubo",
@@ -54,5 +54,5 @@ Suggests:
     rmarkdown
 VignetteBuilder: knitr
 Config/testthat/edition: 3
-Date: 2026-04-27
+Date: 2026-12-10
 Config/roxygen2/version: 8.1.2

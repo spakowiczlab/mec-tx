@@ -1,6 +1,6 @@
 utils::globalVariables(c(
   "method", "k", "coverage_ok", "size_ok", "mean_ari", "homogeneity_rate",
-  "ari_z", "homog_z", "composite_score", "winning_k", "labels", "similarity_score"
+  "ari_z", "homog_z", "composite_score", "winning_k", "labels", "similarity_score", "best_ari", "best_homogeneity_rate", "score"
 ))
 
 #' Select the best clustering algorithm and number of clusters
