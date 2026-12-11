@@ -1,9 +1,19 @@
 # tx_lines.R
 # Detect lines of therapy from treatment timelines.
 #
-# Uses a coalesce approach:
-#   1. Clinician-annotated MedLineRegimen used where available (non-Unknown)
-#   2. Gap-based algorithm for Unknown/Not Applicable records
+# Default rules (line_rule = "hierarchy") follow the ESMO EnLiST framework
+# (Saini et al., Ann Oncol 2026;37:608-623) and clinical line-of-therapy
+# rules, in this order of precedence:
+#   1. Adjuvant, neoadjuvant and consolidation therapy stay in line 1.
+#   2. A record flagged "due to progression" makes the next drug block a
+#      new line.
+#   3. Toxicity, trial, radiation and completed treatment do not start a line.
+#   4. A clinician line number (MedLineRegimen) higher than the current line
+#      is followed.
+#   5. With no flag and no label, a change of drug class starts a new line
+#      (fallback = "class"); a same-class switch stays in the line.
+#   6. Optional gap rule (max_gap, off by default).
+# The earlier gap-based algorithm is kept as line_rule = "gap".
 #
 # KEY DESIGN: Specimen-anchored record filtering
 #   AVATAR captures all medications across a patient's lifetime, including
@@ -14,12 +24,18 @@
 #   contamination, without excluding any patients from the analysis.
 #
 # Architecture:
-#   .map_line_regimen()        -- MedLineRegimen strings --- standardised labels
-#   .line_label_to_rank()      -- label --- numeric rank (Maintenance/Palliative --- NA)
-#   .line_number_to_label()    -- numeric --- label (1 --- "First", 7 --- "Line 7")
-#   .merge_to_blocks()         -- overlapping/concurrent intervals --- blocks
-#   .assign_lines_from_blocks()-- walk blocks chronologically, increment on gap
-#   .flag_consolidation()      -- mark IO-only lines in stage I---III
+#   .map_line_regimen()        -- MedLineRegimen strings to standardised labels
+#   .line_label_to_rank()      -- label to numeric rank (Maintenance/Palliative NA)
+#   .line_number_to_label()    -- numeric to label (1 "First", 7 "Line 7")
+#   .merge_to_blocks()         -- overlapping/concurrent intervals to blocks
+#   .assign_lines_from_blocks()-- gap algorithm (line_rule = "gap")
+#   .flag_consolidation()      -- mark IO-only lines in stage I-III
+#   .tx_class(), .flag_class(), .is_adjuvant()
+#                              -- drug class, change-of-treatment flag, adjuvant
+#   .annotate_blocks()         -- attach flag, label, hold-in-line-1 to blocks
+#   .assign_lines_rules()      -- hierarchy walk over blocks
+#   .prep_records()            -- annotation rows to relative-time records
+#   .collapse_lines()          -- blocks to lines, with line_reason
 #   tx_lines()                 -- exported function
 
 # -- helpers -------------------------------------------------------------------
@@ -246,125 +262,339 @@
 }
 
 
+# -- hierarchy helpers ---------------------------------------------------------
+
+#' Drug classes used for line decisions (radiation, ancillary, others have none)
+#' @noRd
+.tx_class <- function(types) {
+  intersect(types, c("Chemo", "IO", "Small_Molecule", "Targeted", "Hormone"))
+}
+
+#' Classify the ChangeOfTreatment flag
+#' @return "progression", "other" (toxicity, trial, radiation, completed
+#'   treatment) or NA.
+#' @noRd
+.flag_class <- function(x) {
+  x <- tolower(trimws(as.character(x)))
+  dplyr::case_when(
+    x == "yes, due to progression" ~ "progression",
+    x %in% c("yes, due to toxicity", "yes, due to clinical trial",
+             "yes, due to radiation", "completed treatment") ~ "other",
+    TRUE ~ NA_character_
+  )
+}
+
+#' Is a SystemicSurgerySequence value adjuvant / neoadjuvant / both?
+#' @noRd
+.is_adjuvant <- function(x) {
+  grepl("^Systemic therapy (after|before|both)", as.character(x),
+        ignore.case = TRUE)
+}
+
+#' Attach flag, label and adjuvant/consolidation information to blocks
+#'
+#' Records are matched to blocks on relative time. A block takes the flag of
+#' records that end in it (progression over other), the lowest label of records
+#' that start in it, and stay1 when an adjuvant record starts in it or when it
+#' is IO/Small_Molecule-only directly after a Chemo + Radiation block.
+#' @noRd
+.annotate_blocks <- function(blocks, rec, tol) {
+  n <- nrow(blocks)
+  blocks$flag        <- rep(NA_character_, n)
+  blocks$label_rank  <- rep(NA_integer_, n)
+  blocks$stay1       <- rep(FALSE, n)
+  blocks$stay_reason <- rep(NA_character_, n)
+  if (is.null(rec) || nrow(rec) == 0L) return(blocks)
+  for (i in seq_len(n)) {
+    b0 <- blocks$block_start[i]
+    b1 <- blocks$block_end[i]
+    starts_in <- rec$rs >= b0 - tol & rec$rs <= b1 + tol
+    ends_in   <- rec$re >= b0 - tol & rec$re <= b1 + tol
+    fl <- rec$flag[ends_in]
+    blocks$flag[i] <- if (any(fl == "progression", na.rm = TRUE)) {
+      "progression"
+    } else if (any(fl == "other", na.rm = TRUE)) {
+      "other"
+    } else {
+      NA_character_
+    }
+    types_i <- strsplit(blocks$block_types[i], "\\+")[[1L]]
+    lr <- rec$line_rank[starts_in]
+    if (any(!is.na(lr)) && length(.tx_class(types_i)) > 0L)
+      blocks$label_rank[i] <- as.integer(min(lr, na.rm = TRUE))
+    sys_i   <- setdiff(types_i, "Radiation")
+    prev_i  <- if (i > 1L) strsplit(blocks$block_types[i - 1L], "\\+")[[1L]] else character(0)
+    adj_i   <- any(rec$adj[starts_in], na.rm = TRUE)
+    cons_i  <- i > 1L && length(sys_i) > 0L &&
+      all(sys_i %in% c("IO", "Small_Molecule")) &&
+      all(c("Chemo", "Radiation") %in% prev_i)
+    blocks$stay1[i]       <- adj_i || cons_i
+    blocks$stay_reason[i] <- if (adj_i) "adjuvant" else if (cons_i) "consolidation" else NA_character_
+  }
+  blocks
+}
+
+#' Walk annotated blocks and assign a line to each (EnLiST hierarchy)
+#'
+#' Order of precedence for each block with a drug class:
+#' held in line 1 (adjuvant / consolidation) > progression flag on the
+#' previous block > clinician label > drug-class change (fallback) >
+#' optional gap. Blocks with no drug class (radiation only) stay in the line.
+#' @return data.frame with columns line and reason.
+#' @noRd
+.assign_lines_rules <- function(d, follow_label = TRUE, other_blocks = TRUE,
+                                max_gap = Inf, label_over_adjuvant = TRUE,
+                                fallback_class = TRUE) {
+  n       <- nrow(d)
+  cls     <- lapply(strsplit(d$block_types, "\\+"), .tx_class)
+  has_cls <- lengths(cls) > 0L
+  line    <- integer(n)
+  reason  <- character(n)
+  line[1L]   <- 1L
+  reason[1L] <- "first"
+  if (follow_label && !is.na(d$label_rank[1L]) && d$label_rank[1L] > 1L &&
+      (!d$stay1[1L] || label_over_adjuvant)) {
+    line[1L]   <- d$label_rank[1L]
+    reason[1L] <- "label"
+  }
+  last_cls     <- cls[[1L]]
+  last_cls_end <- if (has_cls[1L]) d$block_end[1L] else -Inf
+  prev_flag    <- d$flag[1L]
+  pending_prog <- identical(d$flag[1L], "progression")
+  for (i in seq_len(n)[-1L]) {
+    cur <- line[i - 1L]
+    if (!has_cls[i]) {
+      line[i]   <- cur
+      reason[i] <- "same_line"
+      if (identical(d$flag[i], "progression")) pending_prog <- TRUE
+      next
+    }
+    has_label <- follow_label && !is.na(d$label_rank[i])
+    held <- d$stay1[i] && cur == 1L &&
+      !(label_over_adjuvant && has_label && d$label_rank[i] > 1L)
+    new <- FALSE
+    why <- "same_line"
+    prev_ok <- is.na(prev_flag) || (!other_blocks && identical(prev_flag, "other"))
+    if (held) {
+      why <- "held"
+    } else if (pending_prog) {
+      new <- TRUE
+      why <- "progression"
+    } else if (has_label) {
+      new <- d$label_rank[i] > cur
+      if (new) why <- "label"
+    } else if (fallback_class && prev_ok && length(last_cls) > 0L &&
+               length(intersect(cls[[i]], last_cls)) == 0L) {
+      new <- TRUE
+      why <- "class_change"
+    } else if (is.finite(max_gap) && d$block_start[i] - last_cls_end > max_gap) {
+      new <- TRUE
+      why <- "gap"
+    }
+    line[i]   <- cur + as.integer(new)
+    reason[i] <- why
+    if (follow_label && !held && has_label && d$label_rank[i] > line[i]) {
+      line[i]   <- d$label_rank[i]
+      reason[i] <- "label"
+    }
+    pending_prog <- identical(d$flag[i], "progression")
+    prev_flag    <- d$flag[i]
+    last_cls     <- cls[[i]]
+    last_cls_end <- d$block_end[i]
+  }
+  data.frame(line = line, reason = reason, stringsAsFactors = FALSE)
+}
+
+#' One patient's annotation rows to relative-time records
+#'
+#' Time zero is t0 when supplied (the start_age of tx_normalize(), the clock
+#' tx_intervals() uses for relative time); otherwise the patient's earliest
+#' annotated start age.
+#' @noRd
+.prep_records <- function(a, start_col, stop_col, change_col, surg_col,
+                          t0 = NULL) {
+  st <- as.numeric(a[[start_col]])
+  if (is.null(t0) || is.na(t0)) t0 <- suppressWarnings(min(st, na.rm = TRUE))
+  if (!is.finite(t0)) return(NULL)
+  na_chr <- rep(NA_character_, length(st))
+  en  <- if (!is.null(stop_col) && stop_col %in% names(a))
+    as.numeric(a[[stop_col]]) else rep(NA_real_, length(st))
+  en  <- ifelse(is.na(en) | en < st, st, en)
+  chg <- if (!is.null(change_col) && change_col %in% names(a))
+    as.character(a[[change_col]]) else na_chr
+  sur <- if (!is.null(surg_col) && surg_col %in% names(a))
+    as.character(a[[surg_col]]) else na_chr
+  rec <- data.frame(rs = st - t0, re = en - t0,
+                    flag = .flag_class(chg),
+                    line_rank = a$line_rank_ann,
+                    adj = .is_adjuvant(sur),
+                    stringsAsFactors = FALSE)
+  rec[!is.na(rec$rs), , drop = FALSE]
+}
+
+#' Collapse blocks into lines, keeping the reason each line began
+#' @noRd
+.collapse_lines <- function(blocks, res) {
+  blocks$line_id <- res$line
+  blocks$reason  <- res$reason
+  out <- do.call(rbind, lapply(unique(blocks$line_id), function(lid) {
+    b <- blocks[blocks$line_id == lid, , drop = FALSE]
+    all_types <- unique(unlist(strsplit(b$block_types, "\\+")))
+    data.frame(
+      line_number          = lid,
+      line_start           = min(b$block_start),
+      line_end             = max(b$block_end),
+      line_types           = paste(sort(all_types), collapse = "+"),
+      line_duration_months = (max(b$block_end) - min(b$block_start)) * 12,
+      line_label           = .line_number_to_label(lid),
+      line_source          = if (b$reason[1L] == "label") "annotated" else "computed",
+      line_reason          = b$reason[1L],
+      stringsAsFactors     = FALSE
+    )
+  }))
+  out[order(out$line_number), , drop = FALSE]
+}
+
+
+
 # -- exported function ---------------------------------------------------------
+
 
 #' Detect Lines of Therapy from Treatment Timelines
 #'
-#' Identifies lines of therapy for each patient by combining
-#' clinician-annotated \code{MedLineRegimen} labels (where available and
-#' non-Unknown) with a gap-based algorithm for unannotated records.
-#' Applies specimen-anchored record filtering to remove prior-cancer drug
-#' contamination from the AVATAR registry before any line detection.
+#' Assigns lines of therapy to each patient from a treatment timeline. The
+#' default rules (\code{line_rule = "hierarchy"}) follow the ESMO EnLiST
+#' framework (Saini et al., Ann Oncol 2026;37:608-623) and clinical
+#' line-of-therapy rules, with a drug-class fallback where progression is not
+#' recorded.
+#' The earlier gap-based algorithm is kept as \code{line_rule = "gap"}.
+#' Specimen-anchored record filtering removes prior-cancer drug records before
+#' any line detection.
 #'
-#' @param timeline A data frame --- the direct output of
-#'   \code{\link{tx_intervals}}. Must contain columns \code{sample},
-#'   \code{start_year}, \code{end_year}, and \code{type}.
-#' @param annotations A data frame or \code{NULL}. The AVATAR Medication
-#'   annotation file containing \code{MedLineRegimen} labels. Must contain
-#'   columns named in \code{ann_id_col}, \code{ann_line_col}, and
-#'   \code{ann_start_col}. \code{NULL} runs algorithm-only mode with no
-#'   annotation coalescing. Default \code{NULL}.
-#' @param meta A data frame or \code{NULL}. Patient-level metadata
-#'   (e.g. \code{Cluster_surv} or \code{LUAD_metadata}). Must contain
-#'   \code{sample}. Used for: grouping variable join (\code{group_var}),
-#'   stage extraction (\code{stage_col}), \code{AvatarKey} crosswalk for
-#'   annotation joining, and specimen age for record-level filtering.
-#'   Default \code{NULL}.
-#' @param group_var Character string or \code{NULL}. Column in \code{meta}
-#'   for group comparison (e.g. \code{"CAlevel"}). If supplied, a
-#'   Wilcoxon / Kruskal-Wallis comparison of \code{n_lines} and
-#'   \code{first_line_duration_months} is computed between groups.
-#'   Default \code{NULL}.
-#' @param ann_id_col Character string. Patient identifier column in
-#'   \code{annotations}. Used for the \code{AvatarKey} --- \code{sample}
-#'   crosswalk via \code{meta}. Default \code{"AvatarKey"}.
-#' @param ann_line_col Character string. Line annotation column in
-#'   \code{annotations}. Default \code{"MedLineRegimen"}.
-#' @param ann_start_col Character string. Treatment start age column in
-#'   \code{annotations} (years). Used for specimen-anchored filtering of
-#'   annotation records. Default \code{"AgeAtMedStart"}.
-#' @param gap_threshold Numeric. Gap in years above which consecutive
-#'   treatment blocks are assigned to a new line. Default \code{3/52}
-#'   (~3 weeks). PI-confirmed threshold for AVATAR data.
-#' @param continuation_types Character vector. Treatment types that may
-#'   represent consolidation / adjuvant therapy rather than a true new
-#'   line. IO-only lines containing only these types are flagged
-#'   \code{"possible_consolidation"} in stage I---III patients. Default
-#'   \code{"IO"}.
-#' @param continuation_stages Character vector. Stage values where
-#'   consolidation flagging is applied. Default \code{c("I","II","III")}.
-#' @param stage_col Character string or \code{NULL}. Column in \code{meta}
-#'   containing cancer stage, used for consolidation flagging. \code{NULL}
-#'   disables flagging. Default \code{NULL}.
-#' @param exclude_types Character vector or \code{NULL}. Treatment types
-#'   to remove from \code{timeline} before line detection. Recommended:
-#'   \code{c("Ancillary", "Others")} to avoid short ancillary records
-#'   triggering spurious line breaks. Default \code{NULL}.
-#' @param specimen_age_col Character string. Column in \code{meta}
-#'   containing specimen collection age in years. Used for specimen-
-#'   anchored record filtering in both \code{timeline} and
-#'   \code{annotations}. Default \code{"Age.At.Specimen.Collection"}.
-#' @param specimen_buffer Numeric. Years before specimen collection date
-#'   to allow medication records. Records with start age earlier than
-#'   \code{specimen_age - specimen_buffer} are dropped. Default \code{0.25}
-#'   (3 months) --- covers the window where lung cancer treatment begins
-#'   just before biopsy processing. Increase cautiously; large values
-#'   risk re-introducing prior-cancer contamination.
-#' @param filter_timeline Logical. If \code{TRUE}, apply specimen-anchored
-#'   filtering to \code{timeline} intervals. Set to \code{FALSE} when
-#'   \code{timeline} uses relative time from \code{TimeSinceTreatmentStart}
-#'   (cannot be compared to absolute specimen age). Annotation filtering
-#'   always runs regardless of this flag. Default \code{TRUE}.
+#' @param timeline A data frame, the direct output of \code{\link{tx_intervals}}.
+#'   Must contain \code{sample}, \code{start_year}, \code{end_year} and
+#'   \code{type}.
+#' @param annotations A data frame or \code{NULL}. The AVATAR Medication file.
+#'   Must contain the columns named in \code{ann_id_col}, \code{ann_line_col}
+#'   and \code{ann_start_col}. Optional columns (\code{ann_stop_col},
+#'   \code{ann_change_col}, \code{ann_surgery_col}) add stop ages, reasons for
+#'   a change and surgery sequence. \code{NULL} runs algorithm-only mode.
+#' @param meta A data frame or \code{NULL}. Patient-level metadata with
+#'   \code{sample}. Used for the grouping variable, stage, the
+#'   \code{ann_id_col} to \code{sample} crosswalk and specimen age.
+#' @param group_var Character or \code{NULL}. Column in \code{meta} for a group
+#'   comparison of \code{n_lines} and \code{first_line_duration_months}.
+#' @param ann_id_col Character. Patient identifier in \code{annotations}.
+#'   Default \code{"AvatarKey"}.
+#' @param ann_line_col Character. Clinician line column. Default
+#'   \code{"MedLineRegimen"}.
+#' @param ann_start_col Character. Treatment start age (years). Default
+#'   \code{"AgeAtMedStart"}.
+#' @param gap_threshold Numeric, years. Used only when
+#'   \code{line_rule = "gap"}: a gap longer than this starts a new line.
+#'   Default \code{3/52}.
+#' @param continuation_types Character vector. Types that may represent
+#'   consolidation; IO-only lines after line 1 in stage I-III are flagged
+#'   \code{"possible_consolidation"}. Default \code{"IO"}.
+#' @param continuation_stages Character vector. Stages where that flag applies.
+#'   Default \code{c("I", "II", "III")}.
+#' @param stage_col Character or \code{NULL}. Stage column in \code{meta}.
+#' @param exclude_types Character vector or \code{NULL}. Types removed from
+#'   \code{timeline} before line detection.
+#' @param specimen_age_col Character. Specimen age column in \code{meta}.
+#'   Default \code{"Age.At.Specimen.Collection"}.
+#' @param specimen_buffer Numeric, years. Records starting earlier than
+#'   specimen age minus this are dropped. Default \code{0.25}.
+#' @param filter_timeline Logical. Apply specimen filtering to
+#'   \code{timeline}. Use \code{FALSE} for relative-time timelines. Annotation
+#'   filtering always runs. Default \code{TRUE}.
+#' @param line_rule \code{"hierarchy"} (default) uses the EnLiST-based rules;
+#'   \code{"gap"} uses the earlier gap algorithm with \code{gap_threshold}.
+#' @param follow_label Logical. When a clinician line number is higher than the
+#'   current line, use it. Default \code{TRUE}.
+#' @param label_over_adjuvant Logical. Let a clinician label above 1 override
+#'   the rule that keeps adjuvant, neoadjuvant and consolidation therapy in
+#'   line 1. Default \code{TRUE}.
+#' @param fallback \code{"class"} (default) starts a new line when the drug
+#'   class changes and no progression flag or label is available. This is a
+#'   stand-in for missing progression data, not an EnLiST rule. \code{"none"}
+#'   starts new lines only from progression flags, labels or \code{max_gap}.
+#' @param other_blocks Logical. If \code{TRUE} (default), a block flagged for
+#'   toxicity, trial, radiation or completed treatment blocks the class-change
+#'   fallback for the next block.
+#' @param max_gap Numeric, years. A gap longer than this between drug blocks of
+#'   a shared class starts a new line. Default \code{Inf} (off), following
+#'   EnLiST, which sets no time threshold. Algorithms for data without
+#'   progression records use 28-90 days (about 0.08-0.25 years).
+#' @param match_tolerance Numeric, years. Tolerance when matching annotation
+#'   records to treatment blocks on relative time. Default \code{4/52}, one
+#'   grid cell.
+#' @param ann_change_col Character or \code{NULL}. Column with the reason for a
+#'   change of treatment. Default \code{"ChangeOfTreatment"}. Ignored if absent.
+#' @param ann_surgery_col Character or \code{NULL}. Column with the systemic
+#'   therapy and surgery sequence. Default \code{"SystemicSurgerySequence"}.
+#'   Ignored if absent.
+#' @param ann_stop_col Character or \code{NULL}. Treatment stop age column.
+#'   Default \code{"AgeAtMedStop"}. Ignored if absent.
+#' @param time_zero A data frame with columns \code{sample} and
+#'   \code{start_age}, or \code{NULL}. \code{start_age} is each patient's age
+#'   at the first treatment grid point, which is the output of
+#'   \code{\link{tx_normalize}}; passing that output directly works. It anchors
+#'   annotation records to the relative time scale of \code{timeline}. If
+#'   \code{NULL} and \code{filter_timeline = TRUE} (absolute ages), time zero
+#'   is 0. If \code{NULL} and \code{filter_timeline = FALSE} (relative
+#'   time), each patient's earliest annotated start age is used, which is exact
+#'   only if no earlier records were clipped or filtered.
 #'
-#' @return A named list with four elements:
+#' @return A named list:
 #'   \describe{
-#'     \item{lines}{Data frame with one row per patient -- line.
-#'       Columns: \code{sample}, \code{line_number}, \code{line_label},
-#'       \code{line_types}, \code{line_start}, \code{line_end},
-#'       \code{line_duration_months},
+#'     \item{lines}{One row per patient and line: \code{sample},
+#'       \code{line_number}, \code{line_label}, \code{line_types},
+#'       \code{line_start}, \code{line_end}, \code{line_duration_months},
 #'       \code{line_source} (\code{"annotated"} or \code{"computed"}),
-#'       \code{line_flag} (\code{"confirmed"} or
-#'       \code{"possible_consolidation"}).}
-#'     \item{patient_summary}{Data frame with one row per patient.
-#'       Columns: \code{sample}, \code{n_lines}, \code{max_line},
-#'       \code{first_line_label}, \code{first_line_types},
-#'       \code{first_line_duration_months},
+#'       \code{line_reason} (why the line began: \code{"first"},
+#'       \code{"progression"}, \code{"label"}, \code{"class_change"},
+#'       \code{"gap"}), \code{line_flag}.}
+#'     \item{patient_summary}{One row per patient: \code{n_lines},
+#'       \code{max_line}, \code{n_lines_observed} (lines actually seen, not
+#'       counting skipped clinician line numbers), \code{first_line_label},
+#'       \code{first_line_types}, \code{first_line_duration_months},
 #'       \code{n_possible_consolidation}.}
-#'     \item{group_comparison}{Data frame of Wilcoxon / Kruskal-Wallis
-#'       test results by \code{group_var} for \code{n_lines} and
-#'       \code{first_line_duration_months}. \code{NULL} if \code{group_var}
-#'       is not supplied.}
-#'     \item{params}{Named list recording all function settings for
-#'       reproducibility.}
+#'     \item{group_comparison}{Test results by \code{group_var}, or
+#'       \code{NULL}.}
+#'     \item{params}{All settings, for reproducibility.}
 #'   }
-#'   Returns a list with an empty \code{lines} data frame and a warning
-#'   if no lines are detected.
+#'   An empty \code{lines} data frame and a warning are returned when no lines
+#'   are detected.
 #'
 #' @details
-#' \strong{Specimen-anchored record filtering:} AVATAR captures all
-#' medications across a patient's lifetime, including drugs for prior
-#' cancers. Records are filtered at the individual record level --- any
-#' record with start age earlier than
-#' \code{specimen_age - specimen_buffer} is dropped. This removes
-#' prior-cancer contamination (e.g. Letrozole for breast cancer) without
-#' excluding any patients from the cohort.
+#' \strong{Rules (hierarchy).} For each treatment block, in order: adjuvant,
+#' neoadjuvant and consolidation therapy stay in line 1; a record flagged "due
+#' to progression" makes the next drug block a new line; toxicity, trial,
+#' radiation and completed treatment do not start a line; a clinician line
+#' number higher than the current line is followed; with no flag and no label a
+#' change of drug class starts a new line (\code{fallback = "class"}) and a
+#' same-class switch stays in the line; an optional gap rule applies last.
+#' Drug classes are Chemo, IO, Small_Molecule, Targeted and Hormone. Radiation
+#' alone never starts a line.
 #'
-#' \strong{Coalesce logic:} For each patient, if a non-Unknown
-#' \code{MedLineRegimen} annotation exists after filtering, it overrides
-#' the algorithm-computed label for line 1. Subsequent lines rely on the
-#' gap algorithm. Line 1 is the only line that can be annotation-coalesced
-#' --- higher lines are always algorithm-derived.
+#' \strong{Not implemented.} Early-stage and advanced-stage lines are not
+#' numbered separately (EnLiST eLoT and aLoT), modified lines are not recorded
+#' separately, and an adjuvant block without a clinician label stays in line 1
+#' because planned and reactive adjuvant changes cannot be told apart.
 #'
-#' \strong{Consolidation flagging:} IO-only lines after line 1 in stage
-#' I---III patients are flagged \code{"possible_consolidation"} and must be
-#' reviewed by the PI before counting as true new therapy lines. These
-#' likely represent durvalumab consolidation or adjuvant pembrolizumab.
+#' \strong{Specimen-anchored filtering.} AVATAR records all medications over a
+#' patient's life. Records starting earlier than
+#' \code{specimen_age - specimen_buffer} are dropped at the record level, which
+#' removes prior-cancer drugs without excluding patients.
 #'
-#' \strong{filter_timeline = FALSE:} Use this when \code{timeline} was
-#' produced from \code{tx_intervals()} with relative
-#' \code{TimeSinceTreatmentStart} values. These cannot be compared to
-#' absolute \code{AgeAtMedStart} values and the filter would drop all
-#' records. Annotation filtering still runs.
+#' \strong{Time zero.} In hierarchy mode annotation records must be on the same
+#' clock as \code{timeline}. With \code{filter_timeline = TRUE} the timeline
+#' is in absolute ages and records are used as they are. With
+#' \code{filter_timeline = FALSE} the timeline is relative
+#' (\code{TimeSinceTreatmentStart}); supply \code{time_zero} (the
+#' \code{start_age} of \code{tx_normalize()}) for exact alignment, or the
+#' earliest annotated start age is used.
 #'
 #' @examples
 #' set.seed(42)
@@ -411,7 +641,6 @@
 #' @importFrom dplyr case_when
 #' @importFrom stats wilcox.test kruskal.test median quantile
 #' @export
-
 tx_lines <- function(
     timeline,
     annotations          = NULL,
@@ -427,10 +656,24 @@ tx_lines <- function(
     exclude_types        = NULL,
     specimen_age_col     = "Age.At.Specimen.Collection",
     specimen_buffer      = 0.25,
-    filter_timeline      = TRUE
+    filter_timeline      = TRUE,
+    line_rule            = c("hierarchy", "gap"),
+    follow_label         = TRUE,
+    label_over_adjuvant  = TRUE,
+    fallback             = c("class", "none"),
+    other_blocks         = TRUE,
+    max_gap              = Inf,
+    match_tolerance      = 4 / 52,
+    ann_change_col       = "ChangeOfTreatment",
+    ann_surgery_col      = "SystemicSurgerySequence",
+    ann_stop_col         = "AgeAtMedStop",
+    time_zero            = NULL
 ) {
   
   # -- 0. Input validation -----------------------------------------------------
+  line_rule <- match.arg(line_rule)
+  fallback  <- match.arg(fallback)
+  
   if (!is.data.frame(timeline))
     stop("[tx_lines] 'timeline' must be a data.frame (tx_intervals() output).")
   
@@ -446,6 +689,12 @@ tx_lines <- function(
       if (!col %in% names(annotations))
         stop("[tx_lines] 'annotations' missing column: ", col)
     }
+    if (!is.null(ann_change_col)  && !ann_change_col  %in% names(annotations))
+      ann_change_col  <- NULL
+    if (!is.null(ann_surgery_col) && !ann_surgery_col %in% names(annotations))
+      ann_surgery_col <- NULL
+    if (!is.null(ann_stop_col)    && !ann_stop_col    %in% names(annotations))
+      ann_stop_col    <- NULL
   }
   
   if (!is.numeric(gap_threshold) || gap_threshold <= 0)
@@ -454,9 +703,27 @@ tx_lines <- function(
   if (!is.numeric(specimen_buffer) || specimen_buffer < 0)
     stop("[tx_lines] 'specimen_buffer' must be >= 0 (years).")
   
+  if (!is.numeric(max_gap) || length(max_gap) != 1L || is.na(max_gap) ||
+      max_gap <= 0)
+    stop("[tx_lines] 'max_gap' must be a positive number of years (Inf = off).")
+  
+  if (!is.numeric(match_tolerance) || length(match_tolerance) != 1L ||
+      is.na(match_tolerance) || match_tolerance < 0)
+    stop("[tx_lines] 'match_tolerance' must be >= 0 (years).")
+  
+  t0_lut <- NULL
+  if (!is.null(time_zero)) {
+    if (!is.data.frame(time_zero) ||
+        !all(c("sample", "start_age") %in% names(time_zero)))
+      stop("[tx_lines] 'time_zero' must be a data.frame with columns ",
+           "'sample' and 'start_age' (e.g. the tx_normalize() output).")
+    t0_lut <- unique(as.data.frame(time_zero)[, c("sample", "start_age")])
+    t0_lut <- t0_lut[!duplicated(t0_lut$sample), , drop = FALSE]
+  }
+  
   # -- 1. Build crosswalk and specimen ages from meta --------------------------
   crosswalk    <- NULL
-  specimen_lut <- NULL   # lookup: sample --- specimen age
+  specimen_lut <- NULL   # lookup: sample to specimen age
   
   if (!is.null(meta)) {
     if (!is.data.frame(meta))
@@ -471,10 +738,9 @@ tx_lines <- function(
     }
   }
   
-  # -- 2. Specimen-anchored record filtering --- TIMELINE ------------------------
+  # -- 2. Specimen-anchored record filtering: TIMELINE -------------------------
   # Skipped when filter_timeline = FALSE (relative time scale from
-  # tx_intervals / TimeSinceTreatmentStart cannot be compared to absolute
-  # specimen age --- would drop all records). Annotations filter always runs.
+  # tx_intervals cannot be compared to absolute specimen age).
   
   n_before <- nrow(timeline)
   
@@ -507,44 +773,67 @@ tx_lines <- function(
     timeline <- timeline[!timeline$type %in% exclude_types, , drop = FALSE]
   }
   
-  # -- 4. Specimen-anchored record filtering --- ANNOTATIONS ---------------------
-  # Same logic applied to the Medication file before any annotation join.
+  # -- 4. Specimen-anchored record filtering: ANNOTATIONS ----------------------
+  # ann_rec: every annotation record (hierarchy mode).
+  # ann_mapped: one labelled record per patient (gap mode).
   
+  ann_rec    <- NULL
   ann_mapped <- NULL
   
   if (!is.null(annotations) && !is.null(crosswalk)) {
     
-    # Join sample --- specimen age via AvatarKey crosswalk
-    ann_xwalk <- merge(annotations, crosswalk,     by = ann_id_col, all.x = TRUE)
-    ann_xwalk <- merge(ann_xwalk,   specimen_lut,  by = "sample",   all.x = TRUE)
+    ann_xwalk <- merge(annotations, crosswalk, by = ann_id_col, all.x = TRUE)
     
-    n_ann_before <- nrow(ann_xwalk)
-    keep_ann <- is.na(ann_xwalk[[specimen_age_col]]) |
-      ann_xwalk[[ann_start_col]] >= (ann_xwalk[[specimen_age_col]] - specimen_buffer)
-    ann_xwalk <- ann_xwalk[keep_ann, , drop = FALSE]
+    if (!is.null(specimen_lut)) {
+      ann_xwalk <- merge(ann_xwalk, specimen_lut, by = "sample", all.x = TRUE)
+      
+      n_ann_before <- nrow(ann_xwalk)
+      keep_ann <- is.na(ann_xwalk[[specimen_age_col]]) |
+        ann_xwalk[[ann_start_col]] >= (ann_xwalk[[specimen_age_col]] - specimen_buffer)
+      ann_xwalk <- ann_xwalk[keep_ann, , drop = FALSE]
+      
+      message(sprintf(
+        "[tx_lines] Specimen filter (annotations): dropped %d of %d records",
+        n_ann_before - nrow(ann_xwalk), n_ann_before
+      ))
+    }
     
-    message(sprintf(
-      "[tx_lines] Specimen filter (annotations): dropped %d of %d records",
-      n_ann_before - nrow(ann_xwalk), n_ann_before
-    ))
-    
-    # Map MedLineRegimen --- standardised labels; drop Unknown (--- algorithm handles)
+    # Map MedLineRegimen to standardised labels and ranks
     ann_xwalk$line_label_ann <- .map_line_regimen(ann_xwalk[[ann_line_col]])
     ann_xwalk$line_rank_ann  <- .line_label_to_rank(ann_xwalk$line_label_ann)
     
-    ann_xwalk <- ann_xwalk[
-      !is.na(ann_xwalk$line_label_ann) &
-        !ann_xwalk$line_label_ann %in% c("Maintenance", "Palliative"),
-    ]
+    # Hierarchy mode keeps every record (flags matter even without a label)
+    ann_rec <- ann_xwalk[!is.na(ann_xwalk$sample), , drop = FALSE]
     
-    # Per patient: keep the earliest / lowest-ranked annotation to anchor line 1
-    if (nrow(ann_xwalk) > 0L) {
-      ann_xwalk <- ann_xwalk[order(ann_xwalk$sample, ann_xwalk$line_rank_ann,
-                                   ann_xwalk[[ann_start_col]]), ]
-      ann_mapped <- ann_xwalk[!duplicated(ann_xwalk$sample),
-                              c("sample", "line_label_ann", "line_rank_ann"),
-                              drop = FALSE]
+    if (is.null(time_zero) && !isTRUE(filter_timeline) &&
+        line_rule == "hierarchy") {
+      message("[tx_lines] 'time_zero' not supplied: time zero is taken as each ",
+              "patient's earliest annotated start age. Pass time_zero = ",
+              "<tx_normalize() output> to align records exactly.")
     }
+    
+    # Gap mode: one labelled record per patient to anchor line 1
+    ann_lab <- ann_xwalk[
+      !is.na(ann_xwalk$line_label_ann) &
+        !ann_xwalk$line_label_ann %in% c("Maintenance", "Palliative"), ,
+      drop = FALSE
+    ]
+    if (nrow(ann_lab) > 0L) {
+      ann_lab <- ann_lab[order(ann_lab$sample, ann_lab$line_rank_ann,
+                               ann_lab[[ann_start_col]]), ]
+      ann_mapped <- ann_lab[!duplicated(ann_lab$sample),
+                            c("sample", "line_label_ann", "line_rank_ann"),
+                            drop = FALSE]
+    }
+  }
+  
+  if (!is.null(annotations) && is.null(crosswalk)) {
+    warning("[tx_lines] 'annotations' supplied but 'meta' has no '", ann_id_col,
+            "' and 'sample' columns to link them; running without annotations.")
+  }
+  if (!is.null(annotations) && !is.null(crosswalk) && is.null(specimen_lut)) {
+    message("[tx_lines] Annotation specimen filter skipped: '",
+            specimen_age_col, "' not found in meta.")
   }
   
   # -- 5. Per-patient line detection -------------------------------------------
@@ -563,22 +852,53 @@ tx_lines <- function(
       if (length(sv) > 0L) stage_val <- as.character(sv[1L])
     }
     
-    # Merge overlapping intervals --- blocks
+    # Merge overlapping intervals into blocks
     blocks <- .merge_to_blocks(tl_pt)
     if (nrow(blocks) == 0L) next
+    blocks <- blocks[order(blocks$block_start), , drop = FALSE]
     
-    # Assign line numbers via gap algorithm
-    lines_pt <- .assign_lines_from_blocks(blocks, gap_threshold)
-    if (nrow(lines_pt) == 0L) next
-    
-    # Coalesce: override line 1 label with annotation if available
-    if (!is.null(ann_mapped)) {
-      ann_pt <- ann_mapped[ann_mapped$sample == s, , drop = FALSE]
-      if (nrow(ann_pt) > 0L) {
-        idx <- lines_pt$line_number == 1L
-        lines_pt$line_label[idx]  <- ann_pt$line_label_ann[1L]
-        lines_pt$line_source[idx] <- "annotated"
+    if (line_rule == "gap") {
+      
+      # Earlier algorithm: gap between blocks, line 1 label from annotation
+      lines_pt <- .assign_lines_from_blocks(blocks, gap_threshold)
+      if (nrow(lines_pt) == 0L) next
+      
+      if (!is.null(ann_mapped)) {
+        ann_pt <- ann_mapped[ann_mapped$sample == s, , drop = FALSE]
+        if (nrow(ann_pt) > 0L) {
+          idx <- lines_pt$line_number == 1L
+          lines_pt$line_label[idx]  <- ann_pt$line_label_ann[1L]
+          lines_pt$line_source[idx] <- "annotated"
+        }
       }
+      lines_pt$line_reason <- ifelse(lines_pt$line_number == 1L, "first", "gap")
+      
+    } else {
+      
+      # EnLiST hierarchy
+      rec <- NULL
+      if (!is.null(ann_rec)) {
+        a <- ann_rec[which(ann_rec$sample == s), , drop = FALSE]
+        if (nrow(a) > 0L) {
+          t0 <- if (isTRUE(filter_timeline)) 0 else NULL
+          if (!is.null(t0_lut)) {
+            k <- match(s, t0_lut$sample)
+            if (!is.na(k)) t0 <- as.numeric(t0_lut$start_age[k])
+          }
+          rec <- .prep_records(a, ann_start_col, ann_stop_col,
+                               ann_change_col, ann_surgery_col, t0)
+        }
+      }
+      blocks   <- .annotate_blocks(blocks, rec, match_tolerance)
+      res      <- .assign_lines_rules(
+        blocks,
+        follow_label        = follow_label,
+        other_blocks        = other_blocks,
+        max_gap             = max_gap,
+        label_over_adjuvant = label_over_adjuvant,
+        fallback_class      = fallback == "class"
+      )
+      lines_pt <- .collapse_lines(blocks, res)
     }
     
     # Flag possible consolidation
@@ -605,18 +925,19 @@ tx_lines <- function(
   # Reorder columns
   col_order <- c("sample", "line_number", "line_label", "line_types",
                  "line_start", "line_end", "line_duration_months",
-                 "line_source", "line_flag")
+                 "line_source", "line_reason", "line_flag")
   lines_df <- lines_df[, intersect(col_order, names(lines_df)), drop = FALSE]
   rownames(lines_df) <- NULL
   
   # -- 6. Patient-level summary ------------------------------------------------
   patient_summary <- do.call(rbind, lapply(unique(lines_df$sample), function(s) {
-    pt <- lines_df[lines_df$sample == s, ]
+    pt  <- lines_df[lines_df$sample == s, ]
     ln1 <- pt[pt$line_number == min(pt$line_number), ][1L, ]
     data.frame(
       sample                     = s,
       n_lines                    = max(pt$line_number),
       max_line                   = max(pt$line_number),
+      n_lines_observed           = nrow(pt),
       first_line_label           = ln1$line_label,
       first_line_types           = ln1$line_types,
       first_line_duration_months = ln1$line_duration_months,
@@ -685,12 +1006,19 @@ tx_lines <- function(
     rownames(group_comparison) <- NULL
   }
   
-  # -- 8. Return ----------------------------------------------------------------
+  # -- 8. Return ---------------------------------------------------------------
   list(
     lines            = lines_df,
     patient_summary  = patient_summary,
     group_comparison = group_comparison,
     params           = list(
+      line_rule            = line_rule,
+      follow_label         = follow_label,
+      label_over_adjuvant  = label_over_adjuvant,
+      fallback             = fallback,
+      other_blocks         = other_blocks,
+      max_gap              = max_gap,
+      match_tolerance      = match_tolerance,
       gap_threshold        = gap_threshold,
       specimen_buffer      = specimen_buffer,
       specimen_age_col     = specimen_age_col,
@@ -701,6 +1029,10 @@ tx_lines <- function(
       ann_id_col           = ann_id_col,
       ann_line_col         = ann_line_col,
       ann_start_col        = ann_start_col,
+      ann_stop_col         = ann_stop_col,
+      ann_change_col       = ann_change_col,
+      ann_surgery_col      = ann_surgery_col,
+      time_zero_supplied   = !is.null(time_zero),
       filter_timeline      = filter_timeline
     )
   )
