@@ -7,7 +7,7 @@ tx_lines(), and adds tests and a new vignette. See NEWS.md for details.
 
 ## Test environments
 
-* local: R 4.6.1, Red Hat Enterprise Linux 9.4, x86_64
+* local: R 4.6.1, Red Hat Enterprise Linux 9.6, x86_64
   (R CMD check --as-cran)
 * win-builder: R-devel (2026-12-10 r91053 ucrt), Windows Server 2022 x64
 
