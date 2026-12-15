@@ -1,31 +1,20 @@
-## R CMD check results
-0 errors | 0 warnings | 1 note
+## Update
 
-## Notes
-1. checking for future file timestamps: unable to verify current time.
-   This is a known issue on the OSC HPC cluster due to network restrictions.
-   Not a package issue.
-
-## Response to reviewer comments
-
-### Examples wrapped in dontrun{}
-All examples previously wrapped in \dontrun{} have been replaced with
-fully executable synthetic examples using simulated patient data that
-mimics the ORIEN AVATAR structure. No \dontrun{} or \donttest{} wrappers
-remain in any exported function. All examples run successfully in under
-5 seconds on standard hardware.
-
-## Changes since last submission
-- Replaced all \dontrun{} examples with runnable synthetic examples
-- Replaced print()/cat() with message() in flagged files
-- Fixed examples to write to tempdir() instead of user home filespace
-- Expanded Description field
-- Fixed broken GitHub URL to https://github.com/spakowiczlab/mec-tx
+This is an update of mectx from 1.1.1 to 1.2.0. It adds k-selection and
+clustering helper functions (select_optimal_clustering(),
+build_sequences_from_encoded(), build_distance_matrix()), upgrades
+tx_lines(), and adds tests and a new vignette. See NEWS.md for details.
 
 ## Test environments
-- Local: R 4.4.0, Red Hat Enterprise Linux 9.4, x86_64
-- win-builder: R-devel, Windows Server 2022 x64
 
-## Downstream dependencies
-None (new submission)
+* local: R 4.6.1, Red Hat Enterprise Linux 9.4, x86_64
+  (R CMD check --as-cran)
+* win-builder: R-devel (2026-12-10 r91053 ucrt), Windows Server 2022 x64
 
+## R CMD check results
+
+0 errors | 0 warnings | 0 notes
+
+## Reverse dependencies
+
+There are no reverse dependencies.
